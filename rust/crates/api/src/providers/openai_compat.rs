@@ -1,5 +1,7 @@
 use std::collections::{BTreeMap, VecDeque};
-use std::time::Duration;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -92,7 +94,7 @@ impl OpenAiCompatClient {
     }
 
     pub fn from_env(config: OpenAiCompatConfig) -> Result<Self, ApiError> {
-        let Some(api_key) = read_env_non_empty(config.api_key_env)? else {
+        let Some(api_key) = read_api_key_or_saved_login(config)? else {
             return Err(ApiError::missing_credentials(
                 config.provider_name,
                 config.credential_env_vars(),
@@ -870,12 +872,123 @@ fn read_env_non_empty(key: &str) -> Result<Option<String>, ApiError> {
     }
 }
 
+fn read_api_key_or_saved_login(config: OpenAiCompatConfig) -> Result<Option<String>, ApiError> {
+    if let Some(api_key) = read_env_non_empty(config.api_key_env)? {
+        return Ok(Some(api_key));
+    }
+    if matches!(config.provider_name, "OpenAI") {
+        return Ok(read_saved_openai_access_token());
+    }
+    Ok(None)
+}
+
 #[must_use]
 pub fn has_api_key(key: &str) -> bool {
+    if key == "OPENAI_API_KEY" && has_saved_openai_auth() {
+        return true;
+    }
     read_env_non_empty(key)
         .ok()
         .and_then(std::convert::identity)
         .is_some()
+}
+
+#[must_use]
+pub fn has_saved_openai_auth() -> bool {
+    read_saved_openai_access_token().is_some()
+}
+
+fn read_saved_openai_access_token() -> Option<String> {
+    openai_login_candidate_paths()
+        .into_iter()
+        .find_map(|path| read_saved_openai_access_token_from_file(&path))
+}
+
+fn openai_login_candidate_paths() -> Vec<PathBuf> {
+    let Some(home_dir) = resolve_home_dir() else {
+        return Vec::new();
+    };
+    vec![
+        home_dir.join(".codex").join("auth.json"),
+        home_dir.join(".claude").join(".credentials.json"),
+        home_dir.join(".claude.json"),
+    ]
+}
+
+fn resolve_home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("USERPROFILE")
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+        })
+}
+
+fn read_saved_openai_access_token_from_file(path: &Path) -> Option<String> {
+    let contents = fs::read_to_string(path).ok()?;
+    let json = serde_json::from_str::<Value>(&contents).ok()?;
+    let token = extract_saved_openai_access_token(&json)?;
+    (!openai_access_token_is_expired(&token)).then_some(token)
+}
+
+fn extract_saved_openai_access_token(json: &Value) -> Option<String> {
+    json.pointer("/tokens/access_token")
+        .and_then(Value::as_str)
+        .or_else(|| json.pointer("/codexOAuth/accessToken").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn openai_access_token_is_expired(token: &str) -> bool {
+    parse_jwt_exp(token).is_some_and(|expires_at| expires_at <= now_unix_timestamp())
+}
+
+fn parse_jwt_exp(token: &str) -> Option<u64> {
+    let payload = token.split('.').nth(1)?;
+    let decoded = decode_base64url(payload)?;
+    let claims = serde_json::from_slice::<Value>(&decoded).ok()?;
+    claims.get("exp").and_then(Value::as_u64)
+}
+
+fn decode_base64url(input: &str) -> Option<Vec<u8>> {
+    let mut output = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buffer = 0_u32;
+    let mut bits_in_buffer = 0_u8;
+
+    for byte in input.bytes() {
+        let six_bits = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'-' => 62,
+            b'_' => 63,
+            b'=' => continue,
+            _ => return None,
+        };
+        buffer = (buffer << 6) | u32::from(six_bits);
+        bits_in_buffer += 6;
+
+        while bits_in_buffer >= 8 {
+            bits_in_buffer -= 8;
+            output.push(((buffer >> bits_in_buffer) & 0xFF) as u8);
+            buffer = if bits_in_buffer == 0 {
+                0
+            } else {
+                buffer & ((1_u32 << bits_in_buffer) - 1)
+            };
+        }
+    }
+
+    Some(output)
+}
+
+fn now_unix_timestamp() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs())
 }
 
 #[must_use]

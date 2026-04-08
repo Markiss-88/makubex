@@ -20,6 +20,9 @@ pub enum ReadOutcome {
     Exit,
 }
 
+pub const REPL_PROMPT_HEADER: &str = "\x1b[38;5;120m╭─ You\x1b[0m";
+pub const REPL_PROMPT: &str = "╰─> ";
+
 struct SlashCommandHelper {
     completions: Vec<String>,
     current_line: RefCell<String>,
@@ -99,6 +102,7 @@ impl Validator for SlashCommandHelper {}
 impl Helper for SlashCommandHelper {}
 
 pub struct LineEditor {
+    prompt_header: Option<String>,
     prompt: String,
     editor: Editor<SlashCommandHelper, DefaultHistory>,
 }
@@ -106,6 +110,15 @@ pub struct LineEditor {
 impl LineEditor {
     #[must_use]
     pub fn new(prompt: impl Into<String>, completions: Vec<String>) -> Self {
+        Self::with_header(None::<String>, prompt, completions)
+    }
+
+    #[must_use]
+    pub fn with_header(
+        prompt_header: Option<impl Into<String>>,
+        prompt: impl Into<String>,
+        completions: Vec<String>,
+    ) -> Self {
         let config = Config::builder()
             .completion_type(CompletionType::List)
             .edit_mode(EditMode::Emacs)
@@ -117,6 +130,7 @@ impl LineEditor {
         editor.bind_sequence(KeyEvent(KeyCode::Enter, Modifiers::SHIFT), Cmd::Newline);
 
         Self {
+            prompt_header: prompt_header.map(Into::into),
             prompt: prompt.into(),
             editor,
         }
@@ -141,6 +155,8 @@ impl LineEditor {
         if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
             return self.read_line_fallback();
         }
+
+        self.render_prompt_header()?;
 
         if let Some(helper) = self.editor.helper_mut() {
             helper.reset_current_line();
@@ -181,6 +197,9 @@ impl LineEditor {
 
     fn read_line_fallback(&self) -> io::Result<ReadOutcome> {
         let mut stdout = io::stdout();
+        if let Some(prompt_header) = &self.prompt_header {
+            writeln!(stdout, "{prompt_header}")?;
+        }
         write!(stdout, "{}", self.prompt)?;
         stdout.flush()?;
 
@@ -194,6 +213,15 @@ impl LineEditor {
             buffer.pop();
         }
         Ok(ReadOutcome::Submit(buffer))
+    }
+
+    fn render_prompt_header(&self) -> io::Result<()> {
+        let Some(prompt_header) = &self.prompt_header else {
+            return Ok(());
+        };
+        let mut stdout = io::stdout();
+        writeln!(stdout, "{prompt_header}")?;
+        stdout.flush()
     }
 }
 
@@ -221,7 +249,9 @@ fn normalize_completions(completions: Vec<String>) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{slash_command_prefix, LineEditor, SlashCommandHelper};
+    use super::{
+        slash_command_prefix, LineEditor, SlashCommandHelper, REPL_PROMPT, REPL_PROMPT_HEADER,
+    };
     use rustyline::completion::Completer;
     use rustyline::highlight::Highlighter;
     use rustyline::history::{DefaultHistory, History};
@@ -326,5 +356,12 @@ mod tests {
 
         let helper = editor.editor.helper().expect("helper should exist");
         assert_eq!(helper.completions, vec!["/model opus".to_string()]);
+    }
+
+    #[test]
+    fn repl_prompt_uses_visible_chat_frame() {
+        assert!(REPL_PROMPT_HEADER.contains("╭─ You"));
+        assert!(REPL_PROMPT.contains("╰─>"));
+        assert!(!REPL_PROMPT.contains("\x1b["));
     }
 }

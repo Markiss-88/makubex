@@ -111,7 +111,7 @@ const SLASH_COMMAND_SPECS: &[SlashCommandSpec] = &[
         name: "resume",
         aliases: &[],
         summary: "Load a saved session into the REPL",
-        argument_hint: Some("<session-path>"),
+        argument_hint: Some("[session-path]"),
         resume_supported: false,
     },
     SlashCommandSpec {
@@ -1278,7 +1278,7 @@ pub fn validate_slash_command_input(
             SlashCommand::Cost
         }
         "resume" => SlashCommand::Resume {
-            session_path: Some(require_remainder(command, remainder, "<session-path>")?),
+            session_path: normalize_optional_remainder(remainder),
         },
         "config" => SlashCommand::Config {
             section: parse_config_section(&args)?,
@@ -1448,6 +1448,17 @@ fn require_remainder(
     argument_hint: &str,
 ) -> Result<String, SlashCommandParseError> {
     remainder.ok_or_else(|| usage_error(command, argument_hint))
+}
+
+fn normalize_optional_remainder(remainder: Option<String>) -> Option<String> {
+    remainder.and_then(|value| {
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    })
 }
 
 fn parse_permissions_mode(args: &[&str]) -> Result<Option<String>, SlashCommandParseError> {
@@ -3948,6 +3959,10 @@ mod tests {
         );
         assert_eq!(SlashCommand::parse("/cost"), Ok(Some(SlashCommand::Cost)));
         assert_eq!(
+            SlashCommand::parse("/resume"),
+            Ok(Some(SlashCommand::Resume { session_path: None }))
+        );
+        assert_eq!(
             SlashCommand::parse("/resume session.json"),
             Ok(Some(SlashCommand::Resume {
                 session_path: Some("session.json".to_string()),
@@ -4161,7 +4176,7 @@ mod tests {
         assert!(help.contains("/permissions [read-only|workspace-write|danger-full-access]"));
         assert!(help.contains("/clear [--confirm]"));
         assert!(help.contains("/cost"));
-        assert!(help.contains("/resume <session-path>"));
+        assert!(help.contains("/resume [session-path]"));
         assert!(help.contains("/config [env|hooks|model|plugins]"));
         assert!(help.contains("/mcp [list|show <server>|help]"));
         assert!(help.contains("/memory"));

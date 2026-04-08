@@ -13,7 +13,7 @@ mod render;
 use std::collections::BTreeSet;
 use std::env;
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, IsTerminal, Read, Write};
 use std::net::TcpListener;
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
@@ -24,9 +24,10 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use api::{
-    oauth_token_is_expired, resolve_startup_auth_source, AnthropicClient, AuthSource,
-    ContentBlockDelta, InputContentBlock, InputMessage, MessageRequest, MessageResponse,
-    OutputContentBlock, PromptCache, StreamEvent as ApiStreamEvent, ToolChoice, ToolDefinition,
+    has_saved_openai_auth, oauth_token_is_expired, resolve_startup_auth_source,
+    AnthropicClient, AuthSource, ContentBlockDelta, InputContentBlock, InputMessage,
+    MessageRequest, MessageResponse, OutputContentBlock, PromptCache, ProviderClient,
+    ProviderKind, StreamEvent as ApiStreamEvent, ToolChoice, ToolDefinition,
     ToolResultContentBlock,
 };
 
@@ -37,6 +38,10 @@ use commands::{
     slash_command_specs, validate_slash_command_input, SlashCommand,
 };
 use compat_harness::{extract_manifest, UpstreamPaths};
+use crossterm::cursor::{RestorePosition, SavePosition};
+use crossterm::event::{read as read_terminal_event, Event as TerminalEvent, KeyCode as TerminalKeyCode, KeyEventKind};
+use crossterm::execute;
+use crossterm::terminal::{disable_raw_mode, enable_raw_mode, Clear, ClearType};
 use init::initialize_repo;
 use plugins::{PluginHooks, PluginManager, PluginManagerConfig, PluginRegistry};
 use render::{MarkdownStreamState, Spinner, TerminalRenderer};
@@ -266,7 +271,7 @@ impl CliOutputFormat {
 
 #[allow(clippy::too_many_lines)]
 fn parse_args(args: &[String]) -> Result<CliAction, String> {
-    let mut model = DEFAULT_MODEL.to_string();
+    let mut model = default_model_for_current_dir();
     let mut output_format = CliOutputFormat::Text;
     let mut permission_mode_override = None;
     let mut wants_help = false;
@@ -289,11 +294,11 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
                 let value = args
                     .get(index + 1)
                     .ok_or_else(|| "missing value for --model".to_string())?;
-                model = resolve_model_alias(value).to_string();
+                model = resolve_model_alias(value);
                 index += 2;
             }
             flag if flag.starts_with("--model=") => {
-                model = resolve_model_alias(&flag[8..]).to_string();
+                model = resolve_model_alias(&flag[8..]);
                 index += 1;
             }
             "--output-format" => {
@@ -330,7 +335,7 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
                 }
                 return Ok(CliAction::Prompt {
                     prompt,
-                    model: resolve_model_alias(&model).to_string(),
+                    model: resolve_model_alias(&model),
                     output_format,
                     allowed_tools: normalize_allowed_tools(&allowed_tool_values)?,
                     permission_mode: permission_mode_override
@@ -677,13 +682,8 @@ fn levenshtein_distance(left: &str, right: &str) -> usize {
     previous[right_chars.len()]
 }
 
-fn resolve_model_alias(model: &str) -> &str {
-    match model {
-        "opus" => "claude-opus-4-6",
-        "sonnet" => "claude-sonnet-4-6",
-        "haiku" => "claude-haiku-4-5-20251213",
-        _ => model,
-    }
+fn resolve_model_alias(model: &str) -> String {
+    api::resolve_model_alias(model)
 }
 
 fn normalize_allowed_tools(values: &[String]) -> Result<Option<AllowedToolSet>, String> {
@@ -745,6 +745,16 @@ fn default_permission_mode() -> PermissionMode {
         .map(permission_mode_from_label)
         .or_else(config_permission_mode_for_current_dir)
         .unwrap_or(PermissionMode::DangerFullAccess)
+}
+
+fn default_model_for_current_dir() -> String {
+    let configured = env::current_dir()
+        .ok()
+        .and_then(|cwd| {
+            let loader = ConfigLoader::default_for(&cwd);
+            loader.load().ok()?.model().map(ToOwned::to_owned)
+        });
+    configured.unwrap_or_else(|| DEFAULT_MODEL.to_string())
 }
 
 fn config_permission_mode_for_current_dir() -> Option<PermissionMode> {
@@ -1050,12 +1060,17 @@ fn run_doctor(output_format: CliOutputFormat) -> Result<(), Box<dyn std::error::
 
 #[allow(clippy::too_many_lines)]
 fn check_auth_health() -> DiagnosticCheck {
-    let api_key_present = env::var("ANTHROPIC_API_KEY")
+    let anthropic_api_key_present = env::var("ANTHROPIC_API_KEY")
         .ok()
         .is_some_and(|value| !value.trim().is_empty());
-    let auth_token_present = env::var("ANTHROPIC_AUTH_TOKEN")
+    let anthropic_auth_token_present = env::var("ANTHROPIC_AUTH_TOKEN")
         .ok()
         .is_some_and(|value| !value.trim().is_empty());
+    let openai_api_key_present = env::var("OPENAI_API_KEY")
+        .ok()
+        .is_some_and(|value| !value.trim().is_empty());
+    let openai_saved_login_present = has_saved_openai_auth();
+    let openai_auth_available = openai_api_key_present || openai_saved_login_present;
 
     match load_oauth_credentials() {
         Ok(Some(token_set)) => {
@@ -1067,9 +1082,26 @@ fn check_auth_health() -> DiagnosticCheck {
             });
             let mut details = vec![
                 format!(
-                    "Environment       api_key={} auth_token={}",
-                    if api_key_present { "present" } else { "absent" },
-                    if auth_token_present {
+                    "Anthropic env     api_key={} auth_token={}",
+                    if anthropic_api_key_present {
+                        "present"
+                    } else {
+                        "absent"
+                    },
+                    if anthropic_auth_token_present {
+                        "present"
+                    } else {
+                        "absent"
+                    }
+                ),
+                format!(
+                    "OpenAI auth       api_key={} saved_login={}",
+                    if openai_api_key_present {
+                        "present"
+                    } else {
+                        "absent"
+                    },
+                    if openai_saved_login_present {
                         "present"
                     } else {
                         "absent"
@@ -1106,7 +1138,10 @@ fn check_auth_health() -> DiagnosticCheck {
                 },
                 if expired {
                     "saved OAuth credentials are present but expired"
-                } else if api_key_present || auth_token_present {
+                } else if anthropic_api_key_present
+                    || anthropic_auth_token_present
+                    || openai_auth_available
+                {
                     "environment and saved credentials are available"
                 } else {
                     "saved OAuth credentials are available"
@@ -1114,8 +1149,22 @@ fn check_auth_health() -> DiagnosticCheck {
             )
             .with_details(details)
             .with_data(Map::from_iter([
-                ("api_key_present".to_string(), json!(api_key_present)),
-                ("auth_token_present".to_string(), json!(auth_token_present)),
+                (
+                    "api_key_present".to_string(),
+                    json!(anthropic_api_key_present),
+                ),
+                (
+                    "auth_token_present".to_string(),
+                    json!(anthropic_auth_token_present),
+                ),
+                (
+                    "openai_api_key_present".to_string(),
+                    json!(openai_api_key_present),
+                ),
+                (
+                    "openai_saved_login_present".to_string(),
+                    json!(openai_saved_login_present),
+                ),
                 ("saved_oauth_present".to_string(), json!(true)),
                 ("saved_oauth_expired".to_string(), json!(expired)),
                 (
@@ -1131,29 +1180,64 @@ fn check_auth_health() -> DiagnosticCheck {
         }
         Ok(None) => DiagnosticCheck::new(
             "Auth",
-            if api_key_present || auth_token_present {
+            if anthropic_api_key_present || anthropic_auth_token_present || openai_auth_available {
                 DiagnosticLevel::Ok
             } else {
                 DiagnosticLevel::Warn
             },
-            if api_key_present || auth_token_present {
+            if anthropic_api_key_present || anthropic_auth_token_present {
                 "environment credentials are configured"
+            } else if openai_auth_available {
+                "OpenAI-compatible credentials are configured"
             } else {
                 "no API key or saved OAuth credentials were found"
             },
         )
-        .with_details(vec![format!(
-            "Environment       api_key={} auth_token={}",
-            if api_key_present { "present" } else { "absent" },
-            if auth_token_present {
-                "present"
-            } else {
-                "absent"
-            }
-        )])
+        .with_details(vec![
+            format!(
+                "Anthropic env     api_key={} auth_token={}",
+                if anthropic_api_key_present {
+                    "present"
+                } else {
+                    "absent"
+                },
+                if anthropic_auth_token_present {
+                    "present"
+                } else {
+                    "absent"
+                }
+            ),
+            format!(
+                "OpenAI auth       api_key={} saved_login={}",
+                if openai_api_key_present {
+                    "present"
+                } else {
+                    "absent"
+                },
+                if openai_saved_login_present {
+                    "present"
+                } else {
+                    "absent"
+                }
+            ),
+        ])
         .with_data(Map::from_iter([
-            ("api_key_present".to_string(), json!(api_key_present)),
-            ("auth_token_present".to_string(), json!(auth_token_present)),
+            (
+                "api_key_present".to_string(),
+                json!(anthropic_api_key_present),
+            ),
+            (
+                "auth_token_present".to_string(),
+                json!(anthropic_auth_token_present),
+            ),
+            (
+                "openai_api_key_present".to_string(),
+                json!(openai_api_key_present),
+            ),
+            (
+                "openai_saved_login_present".to_string(),
+                json!(openai_saved_login_present),
+            ),
             ("saved_oauth_present".to_string(), json!(false)),
             ("saved_oauth_expired".to_string(), json!(false)),
             ("saved_oauth_expires_at".to_string(), Value::Null),
@@ -1166,8 +1250,22 @@ fn check_auth_health() -> DiagnosticCheck {
             format!("failed to inspect saved credentials: {error}"),
         )
         .with_data(Map::from_iter([
-            ("api_key_present".to_string(), json!(api_key_present)),
-            ("auth_token_present".to_string(), json!(auth_token_present)),
+            (
+                "api_key_present".to_string(),
+                json!(anthropic_api_key_present),
+            ),
+            (
+                "auth_token_present".to_string(),
+                json!(anthropic_auth_token_present),
+            ),
+            (
+                "openai_api_key_present".to_string(),
+                json!(openai_api_key_present),
+            ),
+            (
+                "openai_saved_login_present".to_string(),
+                json!(openai_saved_login_present),
+            ),
             ("saved_oauth_present".to_string(), Value::Null),
             ("saved_oauth_expired".to_string(), Value::Null),
             ("saved_oauth_expires_at".to_string(), Value::Null),
@@ -1729,11 +1827,14 @@ fn resume_session(session_path: &Path, commands: &[String], output_format: CliOu
     };
 
     if commands.is_empty() {
-        println!(
-            "Restored session from {} ({} messages).",
-            resolved_path.display(),
-            session.messages.len()
-        );
+        if output_format == CliOutputFormat::Json {
+            eprintln!("interactive session resume only supports text output");
+            std::process::exit(2);
+        }
+        if let Err(error) = run_repl_resumed(&resolved_path) {
+            eprintln!("failed to restore session: {error}");
+            std::process::exit(1);
+        }
         return;
     }
 
@@ -1963,12 +2064,110 @@ fn format_resume_report(session_path: &str, message_count: usize, turns: u32) ->
     )
 }
 
+fn format_resume_prelude(session_path: &str, session: &Session, turns: u32) -> String {
+    let report = format_resume_report(session_path, session.messages.len(), turns);
+    let history = render_resume_history(session);
+    if history.is_empty() {
+        report
+    } else {
+        format!("{report}\n\n{history}")
+    }
+}
+
+fn render_resume_history(session: &Session) -> String {
+    if session.messages.is_empty() {
+        return String::new();
+    }
+
+    let renderer = TerminalRenderer::new();
+    let mut lines = vec![
+        "Conversation history".to_string(),
+        format!("  Showing          {} saved messages", session.messages.len()),
+    ];
+
+    for (index, message) in session.messages.iter().enumerate() {
+        lines.push(String::new());
+        lines.push(format!(
+            "----- {}. {} -----",
+            index + 1,
+            resume_role_label(message.role)
+        ));
+
+        let rendered = render_resume_message(message, &renderer);
+        if rendered.is_empty() {
+            lines.push("<empty message>".to_string());
+        } else {
+            lines.push(rendered);
+        }
+    }
+
+    lines.join("\n")
+}
+
+fn render_resume_message(message: &ConversationMessage, renderer: &TerminalRenderer) -> String {
+    let mut rendered_blocks = Vec::new();
+
+    for block in &message.blocks {
+        match block {
+            ContentBlock::Text { text } => {
+                let rendered = renderer.render_markdown(text);
+                if rendered.is_empty() {
+                    continue;
+                }
+                rendered_blocks.push(rendered);
+            }
+            ContentBlock::ToolUse { name, input, .. } => {
+                rendered_blocks.push(format_tool_call_start(name, input));
+            }
+            ContentBlock::ToolResult {
+                tool_name,
+                output,
+                is_error,
+                ..
+            } => {
+                rendered_blocks.push(format_tool_result(tool_name, output, *is_error));
+            }
+        }
+    }
+
+    rendered_blocks.join("\n\n")
+}
+
+const fn resume_role_label(role: MessageRole) -> &'static str {
+    match role {
+        MessageRole::System => "System",
+        MessageRole::User => "User",
+        MessageRole::Assistant => "Assistant",
+        MessageRole::Tool => "Tool",
+    }
+}
+
+fn format_rename_report(previous_name: Option<&str>, current_name: Option<&str>, changed: bool) -> String {
+    let previous_name = previous_name.unwrap_or("<unnamed>");
+    let current_name = current_name.unwrap_or("<unnamed>");
+    if changed {
+        format!(
+            "Session renamed
+  Previous name    {previous_name}
+  Current name     {current_name}"
+        )
+    } else {
+        format!(
+            "Session name
+  Current name     {current_name}
+  Usage            /rename <name>"
+        )
+    }
+}
+
 fn render_resume_usage() -> String {
     format!(
         "Resume
   Usage            /resume <session-path|session-id|{LATEST_SESSION_REFERENCE}>
+  No-arg action    list saved sessions and choose one interactively
   Auto-save        .claw/sessions/<session-id>.{PRIMARY_SESSION_EXTENSION}
-  Tip              use /session list to inspect saved sessions"
+  Tip              use /session list to inspect saved sessions
+  Shortcut         claw --resume latest continues the newest saved session"
     )
 }
 
@@ -2353,48 +2552,8 @@ fn run_repl(
     allowed_tools: Option<AllowedToolSet>,
     permission_mode: PermissionMode,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut cli = LiveCli::new(model, true, allowed_tools, permission_mode)?;
-    let mut editor =
-        input::LineEditor::new("> ", cli.repl_completion_candidates().unwrap_or_default());
-    println!("{}", cli.startup_banner());
-
-    loop {
-        editor.set_completions(cli.repl_completion_candidates().unwrap_or_default());
-        match editor.read_line()? {
-            input::ReadOutcome::Submit(input) => {
-                let trimmed = input.trim().to_string();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                if matches!(trimmed.as_str(), "/exit" | "/quit") {
-                    cli.persist_session()?;
-                    break;
-                }
-                match SlashCommand::parse(&trimmed) {
-                    Ok(Some(command)) => {
-                        if cli.handle_repl_command(command)? {
-                            cli.persist_session()?;
-                        }
-                        continue;
-                    }
-                    Ok(None) => {}
-                    Err(error) => {
-                        eprintln!("{error}");
-                        continue;
-                    }
-                }
-                editor.push_history(input);
-                cli.run_turn(&trimmed)?;
-            }
-            input::ReadOutcome::Cancel => {}
-            input::ReadOutcome::Exit => {
-                cli.persist_session()?;
-                break;
-            }
-        }
-    }
-
-    Ok(())
+    let cli = LiveCli::new(model, true, allowed_tools, permission_mode)?;
+    run_repl_loop(cli, None)
 }
 
 #[derive(Debug, Clone)]
@@ -2409,6 +2568,7 @@ struct ManagedSessionSummary {
     path: PathBuf,
     modified_epoch_millis: u128,
     message_count: usize,
+    display_name: Option<String>,
     parent_session_id: Option<String>,
     branch_name: Option<String>,
 }
@@ -2926,6 +3086,44 @@ impl LiveCli {
         Ok(cli)
     }
 
+    fn resume(
+        session_path: &Path,
+        model: String,
+        enable_tools: bool,
+        allowed_tools: Option<AllowedToolSet>,
+        permission_mode: PermissionMode,
+    ) -> Result<(Self, usize), Box<dyn std::error::Error>> {
+        let system_prompt = build_system_prompt()?;
+        let session_state = Session::load_from_path(session_path)?;
+        let message_count = session_state.messages.len();
+        let session_id = session_state.session_id.clone();
+        let runtime = build_runtime(
+            session_state,
+            &session_id,
+            model.clone(),
+            system_prompt.clone(),
+            enable_tools,
+            true,
+            allowed_tools.clone(),
+            permission_mode,
+            None,
+        )?;
+        Ok((
+            Self {
+                model,
+                allowed_tools,
+                permission_mode,
+                system_prompt,
+                runtime,
+                session: SessionHandle {
+                    id: session_id,
+                    path: session_path.to_path_buf(),
+                },
+            },
+            message_count,
+        ))
+    }
+
     fn startup_banner(&self) -> String {
         let cwd = env::current_dir().map_or_else(
             |_| "<unknown>".to_string(),
@@ -2945,13 +3143,13 @@ impl LiveCli {
             |path| path.display().to_string(),
         );
         format!(
-            "\x1b[38;5;196m\
- ██████╗██╗      █████╗ ██╗    ██╗\n\
-██╔════╝██║     ██╔══██╗██║    ██║\n\
-██║     ██║     ███████║██║ █╗ ██║\n\
-██║     ██║     ██╔══██║██║███╗██║\n\
-╚██████╗███████╗██║  ██║╚███╔███╔╝\n\
- ╚═════╝╚══════╝╚═╝  ╚═╝ ╚══╝╚══╝\x1b[0m \x1b[38;5;208mCode\x1b[0m 🦞\n\n\
+            "\x1b[38;5;46m\
+███╗   ███╗ █████╗ ██╗  ██╗██╗   ██╗██████╗ ███████╗██╗  ██╗\n\
+████╗ ████║██╔══██╗██║ ██╔╝██║   ██║██╔══██╗██╔════╝╚██╗██╔╝\n\
+██╔████╔██║███████║█████╔╝ ██║   ██║██████╔╝█████╗   ╚███╔╝ \n\
+██║╚██╔╝██║██╔══██║██╔═██╗ ██║   ██║██╔══██╗██╔══╝   ██╔██╗ \n\
+██║ ╚═╝ ██║██║  ██║██║  ██╗╚██████╔╝██████╔╝███████╗██╔╝ ██╗\n\
+╚═╝     ╚═╝╚═╝  ╚═╝╚═╝  ╚═╝ ╚═════╝ ╚═════╝ ╚══════╝╚═╝  ╚═╝\x1b[0m\n\n\
   \x1b[2mModel\x1b[0m            {}\n\
   \x1b[2mPermissions\x1b[0m      {}\n\
   \x1b[2mBranch\x1b[0m           {}\n\
@@ -3195,6 +3393,7 @@ impl LiveCli {
             SlashCommand::Session { action, target } => {
                 self.handle_session_command(action.as_deref(), target.as_deref())?
             }
+            SlashCommand::Rename { name } => self.rename_session(name)?,
             SlashCommand::Plugins { action, target } => {
                 self.handle_plugins_command(action.as_deref(), target.as_deref())?
             }
@@ -3237,7 +3436,6 @@ impl LiveCli {
             | SlashCommand::Theme { .. }
             | SlashCommand::Voice { .. }
             | SlashCommand::Usage { .. }
-            | SlashCommand::Rename { .. }
             | SlashCommand::Copy { .. }
             | SlashCommand::Hooks { .. }
             | SlashCommand::Context { .. }
@@ -3294,6 +3492,42 @@ impl LiveCli {
             "{}",
             format_sandbox_report(&resolve_sandbox_status(runtime_config.sandbox(), &cwd))
         );
+    }
+
+    fn rename_session(&mut self, name: Option<String>) -> Result<bool, Box<dyn std::error::Error>> {
+        let Some(name) = name else {
+            println!(
+                "{}",
+                format_rename_report(
+                    self.runtime.session().display_name(),
+                    self.runtime.session().display_name(),
+                    false,
+                )
+            );
+            return Ok(false);
+        };
+
+        let mut session = self.runtime.session().clone();
+        let previous_name = session.display_name().map(ToOwned::to_owned);
+        session.set_display_name(Some(name));
+        let next_name = session.display_name().map(ToOwned::to_owned);
+        let runtime = build_runtime(
+            session,
+            &self.session.id,
+            self.model.clone(),
+            self.system_prompt.clone(),
+            true,
+            true,
+            self.allowed_tools.clone(),
+            self.permission_mode,
+            None,
+        )?;
+        self.replace_runtime(runtime)?;
+        println!(
+            "{}",
+            format_rename_report(previous_name.as_deref(), next_name.as_deref(), true)
+        );
+        Ok(true)
     }
 
     fn set_model(&mut self, model: Option<String>) -> Result<bool, Box<dyn std::error::Error>> {
@@ -3435,14 +3669,18 @@ impl LiveCli {
         &mut self,
         session_path: Option<String>,
     ) -> Result<bool, Box<dyn std::error::Error>> {
-        let Some(session_ref) = session_path else {
-            println!("{}", render_resume_usage());
-            return Ok(false);
+        let session_ref = match session_path {
+            Some(session_ref) => session_ref,
+            None => {
+                let Some(selected) = prompt_for_resume_selection(&self.session.id)? else {
+                    return Ok(false);
+                };
+                selected
+            }
         };
 
         let handle = resolve_session_reference(&session_ref)?;
         let session = Session::load_from_path(&handle.path)?;
-        let message_count = session.messages.len();
         let session_id = session.session_id.clone();
         let runtime = build_runtime(
             session,
@@ -3462,9 +3700,9 @@ impl LiveCli {
         };
         println!(
             "{}",
-            format_resume_report(
+            format_resume_prelude(
                 &self.session.path.display().to_string(),
-                message_count,
+                self.runtime.session(),
                 self.runtime.usage().turns(),
             )
         );
@@ -3585,8 +3823,9 @@ impl LiveCli {
                     path: handle.path,
                 };
                 println!(
-                    "Session switched\n  Active session   {}\n  File             {}\n  Messages         {}",
+                    "Session switched\n  Active session   {}\n  Name             {}\n  File             {}\n  Messages         {}",
                     self.session.id,
+                    self.runtime.session().display_name().unwrap_or("<unnamed>"),
                     self.session.path.display(),
                     message_count,
                 );
@@ -3861,9 +4100,10 @@ fn list_managed_sessions() -> Result<Vec<ManagedSessionSummary>, Box<dyn std::er
             .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
             .map(|duration| duration.as_millis())
             .unwrap_or_default();
-        let (id, message_count, parent_session_id, branch_name) =
+        let (id, message_count, display_name, parent_session_id, branch_name) =
             match Session::load_from_path(&path) {
                 Ok(session) => {
+                    let display_name = session.display_name().map(ToOwned::to_owned);
                     let parent_session_id = session
                         .fork
                         .as_ref()
@@ -3875,6 +4115,7 @@ fn list_managed_sessions() -> Result<Vec<ManagedSessionSummary>, Box<dyn std::er
                     (
                         session.session_id,
                         session.messages.len(),
+                        display_name,
                         parent_session_id,
                         branch_name,
                     )
@@ -3887,6 +4128,7 @@ fn list_managed_sessions() -> Result<Vec<ManagedSessionSummary>, Box<dyn std::er
                     0,
                     None,
                     None,
+                    None,
                 ),
             };
         sessions.push(ManagedSessionSummary {
@@ -3894,6 +4136,7 @@ fn list_managed_sessions() -> Result<Vec<ManagedSessionSummary>, Box<dyn std::er
             path,
             modified_epoch_millis,
             message_count,
+            display_name,
             parent_session_id,
             branch_name,
         });
@@ -3912,6 +4155,73 @@ fn latest_managed_session() -> Result<ManagedSessionSummary, Box<dyn std::error:
         .into_iter()
         .next()
         .ok_or_else(|| format_no_managed_sessions().into())
+}
+
+fn run_repl_resumed(session_path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let model = default_model_for_current_dir();
+    let permission_mode =
+        config_permission_mode_for_current_dir().unwrap_or_else(default_permission_mode);
+    let (cli, _) = LiveCli::resume(session_path, model, true, None, permission_mode)?;
+    let resume_report = format_resume_prelude(
+        &session_path.display().to_string(),
+        cli.runtime.session(),
+        cli.runtime.usage().turns(),
+    );
+    run_repl_loop(cli, Some(resume_report))
+}
+
+fn run_repl_loop(
+    mut cli: LiveCli,
+    prelude: Option<String>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut editor =
+        input::LineEditor::with_header(
+            Some(input::REPL_PROMPT_HEADER),
+            input::REPL_PROMPT,
+            cli.repl_completion_candidates().unwrap_or_default(),
+        );
+    if let Some(prelude) = prelude {
+        println!("{prelude}");
+    }
+    println!("{}", cli.startup_banner());
+
+    loop {
+        editor.set_completions(cli.repl_completion_candidates().unwrap_or_default());
+        match editor.read_line()? {
+            input::ReadOutcome::Submit(input) => {
+                let trimmed = input.trim().to_string();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if matches!(trimmed.as_str(), "/exit" | "/quit") {
+                    cli.persist_session()?;
+                    break;
+                }
+                match SlashCommand::parse(&trimmed) {
+                    Ok(Some(command)) => {
+                        if cli.handle_repl_command(command)? {
+                            cli.persist_session()?;
+                        }
+                        continue;
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        eprintln!("{error}");
+                        continue;
+                    }
+                }
+                editor.push_history(input);
+                cli.run_turn(&trimmed)?;
+            }
+            input::ReadOutcome::Cancel => {}
+            input::ReadOutcome::Exit => {
+                cli.persist_session()?;
+                break;
+            }
+        }
+    }
+
+    Ok(())
 }
 
 fn format_missing_session_reference(reference: &str) -> String {
@@ -3953,13 +4263,198 @@ fn render_session_list(active_session_id: &str) -> Result<String, Box<dyn std::e
             (Some(branch_name), None) => format!(" branch={branch_name}"),
             (None, None) => String::new(),
         };
+        let display_name = session
+            .display_name
+            .as_deref()
+            .map_or_else(String::new, |name| format!(" name=\"{name}\""));
         lines.push(format!(
-            "  {id:<20} {marker:<10} msgs={msgs:<4} modified={modified}{lineage} path={path}",
+            "  {id:<20} {marker:<10} msgs={msgs:<4} modified={modified}{display_name}{lineage} path={path}",
             id = session.id,
             msgs = session.message_count,
             modified = format_session_modified_age(session.modified_epoch_millis),
+            display_name = display_name,
             lineage = lineage,
             path = session.path.display(),
+        ));
+    }
+    Ok(lines.join("\n"))
+}
+
+fn prompt_for_resume_selection(
+    active_session_id: &str,
+) -> Result<Option<String>, Box<dyn std::error::Error>> {
+    let sessions = list_managed_sessions()?;
+    if sessions.is_empty() {
+        println!("{}", render_resume_usage());
+        return Ok(None);
+    }
+
+    if io::stdin().is_terminal() && io::stdout().is_terminal() {
+        return prompt_for_resume_selection_interactive(active_session_id, &sessions);
+    }
+
+    println!("{}", render_resume_picker(active_session_id, &sessions)?);
+    prompt_for_resume_selection_fallback(&sessions)
+}
+
+fn prompt_for_resume_selection_fallback(
+    sessions: &[ManagedSessionSummary],
+) -> Result<Option<String>, Box<dyn std::error::Error>> {
+    let mut stdout = io::stdout();
+    loop {
+        write!(stdout, "Select session number or id (Enter to cancel): ")?;
+        stdout.flush()?;
+
+        let mut response = String::new();
+        let bytes_read = io::stdin().read_line(&mut response)?;
+        if bytes_read == 0 {
+            println!();
+            return Ok(None);
+        }
+
+        let trimmed = response.trim();
+        if trimmed.is_empty() {
+            println!("Resume cancelled.");
+            return Ok(None);
+        }
+
+        if let Ok(index) = trimmed.parse::<usize>() {
+            if let Some(session) = sessions.get(index.saturating_sub(1)) {
+                return Ok(Some(session.id.clone()));
+            }
+            println!("Invalid selection: {trimmed}");
+            continue;
+        }
+
+        if sessions.iter().any(|session| session.id == trimmed) {
+            return Ok(Some(trimmed.to_string()));
+        }
+
+        println!("Unknown session: {trimmed}");
+    }
+}
+
+fn prompt_for_resume_selection_interactive(
+    active_session_id: &str,
+    sessions: &[ManagedSessionSummary],
+) -> Result<Option<String>, Box<dyn std::error::Error>> {
+    let mut stdout = io::stdout();
+    let mut selected = sessions
+        .iter()
+        .position(|session| session.id != active_session_id)
+        .unwrap_or(0);
+
+    enable_raw_mode()?;
+    execute!(stdout, SavePosition)?;
+
+    let selection = (|| -> io::Result<Option<String>> {
+        loop {
+            execute!(stdout, RestorePosition, Clear(ClearType::FromCursorDown))?;
+            let frame = render_resume_picker_frame(active_session_id, sessions, selected)
+                .map_err(|error| io::Error::other(error.to_string()))?;
+            write!(
+                stdout,
+                "{}",
+                frame
+            )?;
+            stdout.flush()?;
+
+            let event = read_terminal_event()?;
+            let TerminalEvent::Key(key) = event else {
+                continue;
+            };
+            if key.kind != KeyEventKind::Press {
+                continue;
+            }
+
+            match key.code {
+                TerminalKeyCode::Up | TerminalKeyCode::Char('k') => {
+                    selected = selected.saturating_sub(1);
+                }
+                TerminalKeyCode::Down | TerminalKeyCode::Char('j') => {
+                    selected = (selected + 1).min(sessions.len().saturating_sub(1));
+                }
+                TerminalKeyCode::Home => selected = 0,
+                TerminalKeyCode::End => selected = sessions.len().saturating_sub(1),
+                TerminalKeyCode::Enter => break Ok(Some(sessions[selected].id.clone())),
+                TerminalKeyCode::Esc | TerminalKeyCode::Char('q') => break Ok(None),
+                _ => {}
+            }
+        }
+    })();
+
+    let cleanup_result = execute!(stdout, RestorePosition, Clear(ClearType::FromCursorDown));
+    let raw_mode_result = disable_raw_mode();
+    cleanup_result?;
+    raw_mode_result?;
+
+    let selection = selection?;
+    if selection.is_none() {
+        println!("Resume cancelled.");
+    }
+    Ok(selection)
+}
+
+fn render_resume_picker(
+    active_session_id: &str,
+    sessions: &[ManagedSessionSummary],
+) -> Result<String, Box<dyn std::error::Error>> {
+    let mut lines = vec![
+        "Resume".to_string(),
+        format!("  Directory         {}", sessions_dir()?.display()),
+        "  Choose a saved session:".to_string(),
+    ];
+    for (index, session) in sessions.iter().enumerate() {
+        let marker = if session.id == active_session_id {
+            "current"
+        } else {
+            "saved"
+        };
+        let display_name = session
+            .display_name
+            .as_deref()
+            .map_or_else(String::new, |name| format!("  {name}"));
+        lines.push(format!(
+            "  {index:>2}. {id} [{marker}] msgs={msgs} modified={modified}{display_name}",
+            index = index + 1,
+            id = session.id,
+            msgs = session.message_count,
+            modified = format_session_modified_age(session.modified_epoch_millis),
+            display_name = display_name,
+        ));
+    }
+    lines.push("  Tip               press Enter to cancel".to_string());
+    Ok(lines.join("\n"))
+}
+
+fn render_resume_picker_frame(
+    active_session_id: &str,
+    sessions: &[ManagedSessionSummary],
+    selected_index: usize,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let mut lines = vec![
+        "Resume".to_string(),
+        format!("  Directory         {}", sessions_dir()?.display()),
+        "  Navigate          Up/Down or j/k | Enter select | Esc/q cancel".to_string(),
+    ];
+    for (index, session) in sessions.iter().enumerate() {
+        let marker = if session.id == active_session_id {
+            "current"
+        } else {
+            "saved"
+        };
+        let cursor = if index == selected_index { ">" } else { " " };
+        let display_name = session
+            .display_name
+            .as_deref()
+            .map_or_else(String::new, |name| format!("  {name}"));
+        lines.push(format!(
+            "{cursor} {index:>2}. {id} [{marker}] msgs={msgs} modified={modified}{display_name}",
+            index = index + 1,
+            id = session.id,
+            msgs = session.message_count,
+            modified = format_session_modified_age(session.modified_epoch_millis),
+            display_name = display_name,
         ));
     }
     Ok(lines.join("\n"))
@@ -4015,6 +4510,7 @@ fn render_repl_help() -> String {
         "  Shift+Enter/Ctrl+J   Insert a newline".to_string(),
         "  Auto-save            .claw/sessions/<session-id>.jsonl".to_string(),
         "  Resume latest        /resume latest".to_string(),
+        "  Rename session       /rename <name>".to_string(),
         "  Browse sessions      /session list".to_string(),
         String::new(),
         render_slash_command_help(),
@@ -5451,7 +5947,7 @@ impl runtime::PermissionPrompter for CliPermissionPrompter {
 
 struct AnthropicRuntimeClient {
     runtime: tokio::runtime::Runtime,
-    client: AnthropicClient,
+    client: ProviderClient,
     session_id: String,
     model: String,
     enable_tools: bool,
@@ -5471,13 +5967,22 @@ impl AnthropicRuntimeClient {
         tool_registry: GlobalToolRegistry,
         progress_reporter: Option<InternalPromptProgressReporter>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        let resolved_model = api::resolve_model_alias(&model);
+        let client = match api::detect_provider_kind(&resolved_model) {
+            ProviderKind::Anthropic => ProviderClient::from_model_with_anthropic_auth(
+                &resolved_model,
+                Some(resolve_cli_auth_source()?),
+            )?
+            .with_prompt_cache(PromptCache::new(session_id)),
+            ProviderKind::OpenAi | ProviderKind::Xai => {
+                ProviderClient::from_model(&resolved_model)?
+            }
+        };
         Ok(Self {
             runtime: tokio::runtime::Runtime::new()?,
-            client: AnthropicClient::from_auth(resolve_cli_auth_source()?)
-                .with_base_url(api::read_base_url())
-                .with_prompt_cache(PromptCache::new(session_id)),
+            client,
             session_id: session_id.to_string(),
-            model,
+            model: resolved_model,
             enable_tools,
             emit_output,
             allowed_tools,
@@ -6298,7 +6803,7 @@ fn response_to_events(
     Ok(events)
 }
 
-fn push_prompt_cache_record(client: &AnthropicClient, events: &mut Vec<AssistantEvent>) {
+fn push_prompt_cache_record(client: &ProviderClient, events: &mut Vec<AssistantEvent>) {
     if let Some(record) = client.take_last_prompt_cache_record() {
         if let Some(event) = prompt_cache_record_to_runtime_event(record) {
             events.push(AssistantEvent::PromptCache(event));
@@ -6529,7 +7034,7 @@ fn print_help_to(out: &mut impl Write) -> io::Result<()> {
     )?;
     writeln!(
         out,
-        "      Inspect or maintain a saved session without entering the REPL"
+        "      Resume a saved session in the REPL, or run resume-safe slash commands directly"
     )?;
     writeln!(out, "  claw help")?;
     writeln!(out, "      Alias for --help")?;
@@ -6656,18 +7161,22 @@ mod tests {
         format_compact_report, format_cost_report, format_internal_prompt_progress_line,
         format_issue_report, format_model_report, format_model_switch_report,
         format_permissions_report, format_permissions_switch_report, format_pr_report,
-        format_resume_report, format_status_report, format_tool_call_start, format_tool_result,
-        format_ultraplan_report, format_unknown_slash_command,
+        format_rename_report, format_resume_prelude, format_resume_report, format_status_report,
+        format_tool_call_start, format_tool_result, format_ultraplan_report,
+        format_unknown_slash_command,
         format_unknown_slash_command_message, format_user_visible_api_error,
         normalize_permission_mode, parse_args, parse_git_status_branch,
         parse_git_status_metadata_for, parse_git_workspace_summary, permission_policy,
         print_help_to, push_output_block, render_config_report, render_diff_report,
-        render_diff_report_for, render_memory_report, render_repl_help, render_resume_usage,
-        resolve_model_alias, resolve_session_reference, response_to_events,
+        render_diff_report_for, render_memory_report, render_repl_help, render_resume_history,
+        render_resume_usage,
+        render_resume_picker, render_resume_picker_frame, resolve_model_alias,
+        resolve_session_reference, response_to_events,
         resume_supported_slash_commands, run_resume_command,
         slash_command_completion_candidates_with_sessions, status_context, validate_no_args,
         write_mcp_server_fixture, CliAction, CliOutputFormat, CliToolExecutor, GitWorkspaceSummary,
         InternalPromptProgressEvent, InternalPromptProgressState, LiveCli, LocalHelpTopic,
+        ManagedSessionSummary,
         SlashCommand, StatusUsage, DEFAULT_MODEL,
     };
     use api::{ApiError, MessageResponse, OutputContentBlock, Usage};
@@ -7475,7 +7984,7 @@ mod tests {
         assert!(help.contains("/permissions [read-only|workspace-write|danger-full-access]"));
         assert!(help.contains("/clear [--confirm]"));
         assert!(help.contains("/cost"));
-        assert!(help.contains("/resume <session-path>"));
+        assert!(help.contains("/resume [session-path]"));
         assert!(help.contains("/config [env|hooks|model|plugins]"));
         assert!(help.contains("/mcp [list|show <server>|help]"));
         assert!(help.contains("/memory"));
@@ -7533,6 +8042,7 @@ mod tests {
 
         assert!(banner.contains("Tab"));
         assert!(banner.contains("workflow completions"));
+        assert!(banner.contains("███╗   ███╗"));
 
         fs::remove_dir_all(root).expect("cleanup temp dir");
         std::env::remove_var("ANTHROPIC_API_KEY");
@@ -7563,6 +8073,61 @@ mod tests {
         assert!(report.contains("Session file     session.jsonl"));
         assert!(report.contains("Messages         14"));
         assert!(report.contains("Turns            6"));
+    }
+
+    #[test]
+    fn resume_history_replays_saved_messages() {
+        let mut session = Session::new();
+        session.messages = vec![
+            ConversationMessage::user_text("hello from before"),
+            ConversationMessage::assistant(vec![ContentBlock::Text {
+                text: "saved **assistant** reply".to_string(),
+            }]),
+            ConversationMessage::assistant(vec![ContentBlock::ToolUse {
+                id: "tool-1".to_string(),
+                name: "bash".to_string(),
+                input: "{\"command\":\"pwd\"}".to_string(),
+            }]),
+            ConversationMessage::tool_result("tool-1", "bash", "{\"stdout\":\"C:/Users/user\"}", false),
+        ];
+
+        let rendered = render_resume_history(&session);
+
+        assert!(rendered.contains("Conversation history"));
+        assert!(rendered.contains("Showing          4 saved messages"));
+        assert!(rendered.contains("----- 1. User -----"));
+        assert!(rendered.contains("hello from before"));
+        assert!(rendered.contains("----- 2. Assistant -----"));
+        assert!(rendered.contains("saved"));
+        assert!(rendered.contains("assistant"));
+        assert!(rendered.contains("----- 4. Tool -----"));
+        assert!(rendered.contains("bash"));
+    }
+
+    #[test]
+    fn resume_prelude_includes_history_when_present() {
+        let mut session = Session::new();
+        session.messages = vec![ConversationMessage::user_text("bring back context")];
+
+        let prelude = format_resume_prelude("session.jsonl", &session, 3);
+
+        assert!(prelude.contains("Session resumed"));
+        assert!(prelude.contains("Turns            3"));
+        assert!(prelude.contains("Conversation history"));
+        assert!(prelude.contains("bring back context"));
+    }
+
+    #[test]
+    fn rename_report_uses_sectioned_layout() {
+        let report = format_rename_report(Some("old"), Some("new"), true);
+        assert!(report.contains("Session renamed"));
+        assert!(report.contains("Previous name    old"));
+        assert!(report.contains("Current name     new"));
+
+        let usage = format_rename_report(None, None, false);
+        assert!(usage.contains("Session name"));
+        assert!(usage.contains("Current name     <unnamed>"));
+        assert!(usage.contains("Usage            /rename <name>"));
     }
 
     #[test]
@@ -8108,8 +8673,80 @@ UU conflicted.rs",
     fn resume_usage_mentions_latest_shortcut() {
         let usage = render_resume_usage();
         assert!(usage.contains("/resume <session-path|session-id|latest>"));
+        assert!(usage.contains("list saved sessions and choose one interactively"));
         assert!(usage.contains(".claw/sessions/<session-id>.jsonl"));
         assert!(usage.contains("/session list"));
+        assert!(usage.contains("claw --resume latest"));
+    }
+
+    #[test]
+    fn render_resume_picker_includes_numbered_sessions() {
+        let sessions = vec![
+            ManagedSessionSummary {
+                id: "session-current".to_string(),
+                path: PathBuf::from("C:\\tmp\\session-current.jsonl"),
+                modified_epoch_millis: 0,
+                message_count: 3,
+                display_name: Some("Current Work".to_string()),
+                parent_session_id: None,
+                branch_name: None,
+            },
+            ManagedSessionSummary {
+                id: "session-old".to_string(),
+                path: PathBuf::from("C:\\tmp\\session-old.jsonl"),
+                modified_epoch_millis: 0,
+                message_count: 8,
+                display_name: None,
+                parent_session_id: None,
+                branch_name: None,
+            },
+        ];
+
+        let rendered =
+            render_resume_picker("session-current", &sessions).expect("picker should render");
+
+        assert!(rendered.contains("Choose a saved session"));
+        assert!(rendered.contains("  1. session-current [current]"));
+        assert!(rendered.contains("Current Work"));
+        assert!(rendered.contains("  2. session-old [saved]"));
+    }
+
+    #[test]
+    fn render_resume_picker_frame_marks_selected_session() {
+        let sessions = vec![
+            ManagedSessionSummary {
+                id: "session-current".to_string(),
+                path: PathBuf::from("C:\\tmp\\session-current.jsonl"),
+                modified_epoch_millis: 0,
+                message_count: 3,
+                display_name: None,
+                parent_session_id: None,
+                branch_name: None,
+            },
+            ManagedSessionSummary {
+                id: "session-old".to_string(),
+                path: PathBuf::from("C:\\tmp\\session-old.jsonl"),
+                modified_epoch_millis: 0,
+                message_count: 8,
+                display_name: Some("Older Work".to_string()),
+                parent_session_id: None,
+                branch_name: None,
+            },
+        ];
+
+        let rendered = render_resume_picker_frame("session-current", &sessions, 1)
+            .expect("interactive picker should render");
+
+        assert!(rendered.contains("Navigate          Up/Down or j/k"));
+        assert!(rendered.contains(">  2. session-old [saved]"));
+        assert!(rendered.contains("Older Work"));
+    }
+
+    #[test]
+    fn repl_help_mentions_session_rename() {
+        let help = render_repl_help();
+        assert!(help.contains("Rename session"));
+        assert!(help.contains("/rename <name>"));
     }
 
     fn cwd_lock() -> &'static Mutex<()> {

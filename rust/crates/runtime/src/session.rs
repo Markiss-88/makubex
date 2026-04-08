@@ -75,6 +75,7 @@ struct SessionPersistence {
 pub struct Session {
     pub version: u32,
     pub session_id: String,
+    pub display_name: Option<String>,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
     pub messages: Vec<ConversationMessage>,
@@ -87,6 +88,7 @@ impl PartialEq for Session {
     fn eq(&self, other: &Self) -> bool {
         self.version == other.version
             && self.session_id == other.session_id
+            && self.display_name == other.display_name
             && self.created_at_ms == other.created_at_ms
             && self.updated_at_ms == other.updated_at_ms
             && self.messages == other.messages
@@ -136,6 +138,7 @@ impl Session {
         Self {
             version: SESSION_VERSION,
             session_id: generate_session_id(),
+            display_name: None,
             created_at_ms: now,
             updated_at_ms: now,
             messages: Vec::new(),
@@ -154,6 +157,16 @@ impl Session {
     #[must_use]
     pub fn persistence_path(&self) -> Option<&Path> {
         self.persistence.as_ref().map(|value| value.path.as_path())
+    }
+
+    #[must_use]
+    pub fn display_name(&self) -> Option<&str> {
+        self.display_name.as_deref()
+    }
+
+    pub fn set_display_name(&mut self, value: Option<String>) {
+        self.touch();
+        self.display_name = normalize_optional_string(value);
     }
 
     pub fn save_to_path(&self, path: impl AsRef<Path>) -> Result<(), SessionError> {
@@ -217,6 +230,7 @@ impl Session {
         Self {
             version: self.version,
             session_id: generate_session_id(),
+            display_name: None,
             created_at_ms: now,
             updated_at_ms: now,
             messages: self.messages.clone(),
@@ -239,6 +253,12 @@ impl Session {
             "session_id".to_string(),
             JsonValue::String(self.session_id.clone()),
         );
+        if let Some(display_name) = &self.display_name {
+            object.insert(
+                "display_name".to_string(),
+                JsonValue::String(display_name.clone()),
+            );
+        }
         object.insert(
             "created_at_ms".to_string(),
             JsonValue::Number(i64_from_u64(self.created_at_ms, "created_at_ms")?),
@@ -287,6 +307,10 @@ impl Session {
             .get("session_id")
             .and_then(JsonValue::as_str)
             .map_or_else(generate_session_id, ToOwned::to_owned);
+        let display_name = object
+            .get("display_name")
+            .and_then(JsonValue::as_str)
+            .map(ToOwned::to_owned);
         let created_at_ms = object
             .get("created_at_ms")
             .map(|value| required_u64_from_value(value, "created_at_ms"))
@@ -305,6 +329,7 @@ impl Session {
         Ok(Self {
             version,
             session_id,
+            display_name,
             created_at_ms,
             updated_at_ms,
             messages,
@@ -317,6 +342,7 @@ impl Session {
     fn from_jsonl(contents: &str) -> Result<Self, SessionError> {
         let mut version = SESSION_VERSION;
         let mut session_id = None;
+        let mut display_name = None;
         let mut created_at_ms = None;
         let mut updated_at_ms = None;
         let mut messages = Vec::new();
@@ -353,6 +379,10 @@ impl Session {
                 "session_meta" => {
                     version = required_u32(object, "version")?;
                     session_id = Some(required_string(object, "session_id")?);
+                    display_name = object
+                        .get("display_name")
+                        .and_then(JsonValue::as_str)
+                        .map(ToOwned::to_owned);
                     created_at_ms = Some(required_u64(object, "created_at_ms")?);
                     updated_at_ms = Some(required_u64(object, "updated_at_ms")?);
                     fork = object.get("fork").map(SessionFork::from_json).transpose()?;
@@ -384,6 +414,7 @@ impl Session {
         Ok(Self {
             version,
             session_id: session_id.unwrap_or_else(generate_session_id),
+            display_name,
             created_at_ms: created_at_ms.unwrap_or(now),
             updated_at_ms: updated_at_ms.unwrap_or(created_at_ms.unwrap_or(now)),
             messages,
@@ -438,6 +469,12 @@ impl Session {
             "session_id".to_string(),
             JsonValue::String(self.session_id.clone()),
         );
+        if let Some(display_name) = &self.display_name {
+            object.insert(
+                "display_name".to_string(),
+                JsonValue::String(display_name.clone()),
+            );
+        }
         object.insert(
             "created_at_ms".to_string(),
             JsonValue::Number(i64_from_u64(self.created_at_ms, "created_at_ms")?),
@@ -1035,6 +1072,19 @@ mod tests {
 
         assert_eq!(restored.messages.len(), 2);
         assert_eq!(restored.messages[0], ConversationMessage::user_text("hi"));
+    }
+
+    #[test]
+    fn persists_display_name_in_session_metadata() {
+        let path = temp_session_path("display-name");
+        let mut session = Session::new();
+        session.set_display_name(Some("Investigate API failures".to_string()));
+        session.save_to_path(&path).expect("session should save");
+
+        let restored = Session::load_from_path(&path).expect("session should load");
+        fs::remove_file(&path).expect("temp file should be removable");
+
+        assert_eq!(restored.display_name(), Some("Investigate API failures"));
     }
 
     #[test]
