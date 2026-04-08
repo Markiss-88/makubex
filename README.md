@@ -1,93 +1,118 @@
-# Claw Code
+# MAKUBEX Code
 
 <p align="center">
-  <a href="https://github.com/ultraworkers/claw-code">ultraworkers/claw-code</a>
-  ·
+  <strong>MAKUBEX Code</strong><br />
+  A branded fork of the Rust `claw` agent CLI with session UX and provider updates.
+</p>
+
+<p align="center">
   <a href="./USAGE.md">Usage</a>
-  ·
-  <a href="./rust/README.md">Rust workspace</a>
-  ·
+  |
+  <a href="./rust/README.md">Rust Workspace</a>
+  |
   <a href="./PARITY.md">Parity</a>
-  ·
+  |
   <a href="./ROADMAP.md">Roadmap</a>
-  ·
-  <a href="https://discord.gg/5TUQKqFWd">UltraWorkers Discord</a>
+  |
+  <a href="./PHILOSOPHY.md">Philosophy</a>
 </p>
 
-<p align="center">
-  <a href="https://star-history.com/#ultraworkers/claw-code&Date">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=ultraworkers/claw-code&type=Date&theme=dark" />
-      <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=ultraworkers/claw-code&type=Date" />
-      <img alt="Star history for ultraworkers/claw-code" src="https://api.star-history.com/svg?repos=ultraworkers/claw-code&type=Date" width="600" />
-    </picture>
-  </a>
-</p>
+## Overview
 
-<p align="center">
-  <img src="assets/claw-hero.jpeg" alt="Claw Code" width="300" />
-</p>
+MAKUBEX Code is the working fork of the `claw` CLI in this repository.
 
-Claw Code is the public Rust implementation of the `claw` CLI agent harness.
-The canonical implementation lives in [`rust/`](./rust), and the current source of truth for this repository is **ultraworkers/claw-code**.
+This fork keeps the Rust workspace under [`rust/`](./rust) as the main runtime surface and includes local MAKUBEX-facing changes such as:
 
-> [!IMPORTANT]
-> Start with [`USAGE.md`](./USAGE.md) for build, auth, CLI, session, and parity-harness workflows. Make `claw doctor` your first health check after building, use [`rust/README.md`](./rust/README.md) for crate-level details, read [`PARITY.md`](./PARITY.md) for the current Rust-port checkpoint, and see [`docs/container.md`](./docs/container.md) for the container-first workflow.
+- MAKUBEX startup branding
+- session chooser improvements
+- session rename support
+- session history replay on resume
+- updated prompt/input framing
+- OpenAI-compatible provider work, including local Z.ai / `glm-5.1` usage
 
-## Current repository shape
+## Repository layout
 
-- **`rust/`** — canonical Rust workspace and the `claw` CLI binary
-- **`USAGE.md`** — task-oriented usage guide for the current product surface
-- **`PARITY.md`** — Rust-port parity status and migration notes
-- **`ROADMAP.md`** — active roadmap and cleanup backlog
-- **`PHILOSOPHY.md`** — project intent and system-design framing
-- **`src/` + `tests/`** — companion Python/reference workspace and audit helpers; not the primary runtime surface
+- [`rust/`](./rust) - canonical Rust workspace and CLI implementation
+- [`USAGE.md`](./USAGE.md) - practical CLI, auth, config, and session usage
+- [`PARITY.md`](./PARITY.md) - Rust-port parity and tracking notes
+- [`ROADMAP.md`](./ROADMAP.md) - active backlog and follow-up work
+- [`PHILOSOPHY.md`](./PHILOSOPHY.md) - project intent and operating model
+- [`docs/`](./docs) - supporting workflow and container docs
 
 ## Quick start
 
 ```bash
 cd rust
 cargo build --workspace
-./target/debug/claw --help
+./target/debug/claw
+```
+
+Recommended first check inside the REPL:
+
+```text
+/doctor
+```
+
+One-shot prompt mode:
+
+```bash
+cd rust
 ./target/debug/claw prompt "summarize this repository"
 ```
 
-Authenticate with either an API key or the built-in OAuth flow:
+Resume the newest saved session:
+
+```bash
+cd rust
+./target/debug/claw --resume latest
+```
+
+## Authentication and model setup
+
+You can use either direct provider credentials or the built-in login flow, depending on your configuration.
+
+Examples:
 
 ```bash
 export ANTHROPIC_API_KEY="sk-ant-..."
-# or
+```
+
+or:
+
+```bash
 cd rust
 ./target/debug/claw login
 ```
 
-Run the workspace test suite:
+This fork also supports OpenAI-compatible provider setups used locally in this workspace.
+
+## Session workflow
+
+Saved REPL sessions live under `.claw/sessions/`.
+
+Current session UX in this fork includes:
+
+- `claw --resume latest` opening the resumed REPL directly
+- `/resume` showing saved sessions interactively
+- `/rename <name>` for naming sessions
+- restored history printing when a session is resumed
+
+## Build and test
 
 ```bash
 cd rust
 cargo test --workspace
 ```
 
-## Documentation map
+If you only need the CLI binary:
 
-- [`USAGE.md`](./USAGE.md) — quick commands, auth, sessions, config, parity harness
-- [`rust/README.md`](./rust/README.md) — crate map, CLI surface, features, workspace layout
-- [`PARITY.md`](./PARITY.md) — parity status for the Rust port
-- [`rust/MOCK_PARITY_HARNESS.md`](./rust/MOCK_PARITY_HARNESS.md) — deterministic mock-service harness details
-- [`ROADMAP.md`](./ROADMAP.md) — active roadmap and open cleanup work
-- [`PHILOSOPHY.md`](./PHILOSOPHY.md) — why the project exists and how it is operated
+```bash
+cd rust
+cargo install --path crates/rusty-claude-cli --force
+```
 
-## Ecosystem
+## Notes
 
-Claw Code is built in the open alongside the broader UltraWorkers toolchain:
-
-- [clawhip](https://github.com/Yeachan-Heo/clawhip)
-- [oh-my-openagent](https://github.com/code-yeongyu/oh-my-openagent)
-- [oh-my-claudecode](https://github.com/Yeachan-Heo/oh-my-claudecode)
-- [oh-my-codex](https://github.com/Yeachan-Heo/oh-my-codex)
-- [UltraWorkers Discord](https://discord.gg/5TUQKqFWd)
-
-## Ownership / affiliation disclaimer
-
-- This repository does **not** claim ownership of the original Claude Code source material.
-- This repository is **not affiliated with, endorsed by, or maintained by Anthropic**.
+- This repository is an actively customized fork, not a stock upstream checkout.
+- Upstream history originally came from `ultraworkers/claw-code`.
+- The current working identity of this fork is MAKUBEX Code.
