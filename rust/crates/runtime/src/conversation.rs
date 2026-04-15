@@ -1048,7 +1048,7 @@ mod tests {
             PermissionPolicy::new(PermissionMode::DangerFullAccess),
             vec!["system".to_string()],
             &RuntimeFeatureConfig::default().with_hooks(RuntimeHookConfig::new(
-                vec![shell_snippet("printf 'blocked by hook'; exit 2")],
+                vec![shell_print_and_exit("blocked by hook", 2)],
                 Vec::new(),
                 Vec::new(),
             )),
@@ -1111,7 +1111,7 @@ mod tests {
             PermissionPolicy::new(PermissionMode::DangerFullAccess),
             vec!["system".to_string()],
             &RuntimeFeatureConfig::default().with_hooks(RuntimeHookConfig::new(
-                vec![shell_snippet("printf 'broken hook'; exit 1")],
+                vec![shell_print_and_exit("broken hook", 1)],
                 Vec::new(),
                 Vec::new(),
             )),
@@ -1180,8 +1180,8 @@ mod tests {
             PermissionPolicy::new(PermissionMode::DangerFullAccess),
             vec!["system".to_string()],
             &RuntimeFeatureConfig::default().with_hooks(RuntimeHookConfig::new(
-                vec![shell_snippet("printf 'pre hook ran'")],
-                vec![shell_snippet("printf 'post hook ran'")],
+                vec![shell_print("pre hook ran")],
+                vec![shell_print("post hook ran")],
                 Vec::new(),
             )),
         );
@@ -1258,8 +1258,8 @@ mod tests {
             vec!["system".to_string()],
             &RuntimeFeatureConfig::default().with_hooks(RuntimeHookConfig::new(
                 Vec::new(),
-                vec![shell_snippet("printf 'post hook should not run'")],
-                vec![shell_snippet("printf 'failure hook ran'")],
+                vec![shell_print("post hook should not run")],
+                vec![shell_print("failure hook ran")],
             )),
         );
 
@@ -1454,13 +1454,23 @@ mod tests {
     }
 
     #[cfg(windows)]
-    fn shell_snippet(script: &str) -> String {
-        script.replace('\'', "\"")
+    fn shell_print(text: &str) -> String {
+        format!("echo {text}")
+    }
+
+    #[cfg(windows)]
+    fn shell_print_and_exit(text: &str, code: i32) -> String {
+        format!("echo {text} & exit /b {code}")
     }
 
     #[cfg(not(windows))]
-    fn shell_snippet(script: &str) -> String {
-        script.to_string()
+    fn shell_print(text: &str) -> String {
+        format!("printf '{}'", text)
+    }
+
+    #[cfg(not(windows))]
+    fn shell_print_and_exit(text: &str, code: i32) -> String {
+        format!("printf '{}'; exit {}", text, code)
     }
 
     #[test]

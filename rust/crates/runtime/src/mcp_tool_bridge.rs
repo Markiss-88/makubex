@@ -314,7 +314,6 @@ impl McpToolRegistry {
 mod tests {
     use std::collections::BTreeMap;
     use std::fs;
-    use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -339,6 +338,35 @@ mod tests {
             let _ = fs::remove_dir_all(root);
         }
     }
+
+    fn python_command() -> String {
+        if cfg!(windows) {
+            "py".to_string()
+        } else {
+            "python3".to_string()
+        }
+    }
+
+    fn python_args(script_path: &Path) -> Vec<String> {
+        let mut args = Vec::new();
+        if cfg!(windows) {
+            args.push("-3".to_string());
+        }
+        args.push(script_path.to_string_lossy().into_owned());
+        args
+    }
+
+    #[cfg(unix)]
+    fn make_executable(path: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mut permissions = fs::metadata(path).expect("metadata").permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(path, permissions).expect("chmod");
+    }
+
+    #[cfg(not(unix))]
+    fn make_executable(_path: &Path) {}
 
     fn write_bridge_mcp_server_script() -> PathBuf {
         let root = temp_dir();
@@ -430,9 +458,7 @@ mod tests {
         ]
         .join("\n");
         fs::write(&script_path, script).expect("write script");
-        let mut permissions = fs::metadata(&script_path).expect("metadata").permissions();
-        permissions.set_mode(0o755);
-        fs::set_permissions(&script_path, permissions).expect("chmod");
+        make_executable(&script_path);
         script_path
     }
 
@@ -444,8 +470,8 @@ mod tests {
         ScopedMcpServerConfig {
             scope: ConfigSource::Local,
             config: McpServerConfig::Stdio(McpStdioServerConfig {
-                command: "python3".to_string(),
-                args: vec![script_path.to_string_lossy().into_owned()],
+                command: python_command(),
+                args: python_args(script_path),
                 env: BTreeMap::from([
                     ("MCP_SERVER_LABEL".to_string(), server_name.to_string()),
                     (

@@ -151,6 +151,10 @@ impl LineEditor {
         }
     }
 
+    pub fn set_prompt_header(&mut self, prompt_header: Option<impl Into<String>>) {
+        self.prompt_header = prompt_header.map(Into::into);
+    }
+
     pub fn read_line(&mut self) -> io::Result<ReadOutcome> {
         if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
             return self.read_line_fallback();
@@ -356,6 +360,17 @@ mod tests {
 
         let helper = editor.editor.helper().expect("helper should exist");
         assert_eq!(helper.completions, vec!["/model opus".to_string()]);
+    }
+
+    #[test]
+    fn set_prompt_header_replaces_existing_header() {
+        let mut editor = LineEditor::with_header(Some("You"), "> ", vec!["/help".to_string()]);
+        editor.set_prompt_header(Some("You\nSession: renamed"));
+
+        assert_eq!(
+            editor.prompt_header.as_deref(),
+            Some("You\nSession: renamed")
+        );
     }
 
     #[test]

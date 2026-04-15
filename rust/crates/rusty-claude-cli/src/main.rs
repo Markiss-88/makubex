@@ -143,6 +143,25 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             commands,
             output_format,
         } => resume_session(&session_path, &commands, output_format),
+        CliAction::Resume {
+            session_ref,
+            output_format,
+        } => run_resume_subcommand(session_ref.as_deref(), output_format)?,
+        CliAction::Fork {
+            session_ref,
+            branch_name,
+            model,
+            allowed_tools,
+            permission_mode,
+            output_format,
+        } => run_fork_subcommand(
+            session_ref.as_deref(),
+            branch_name.as_deref(),
+            model,
+            allowed_tools,
+            permission_mode,
+            output_format,
+        )?,
         CliAction::Status {
             model,
             permission_mode,
@@ -157,6 +176,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             permission_mode,
         } => LiveCli::new(model, true, allowed_tools, permission_mode)?
             .run_turn_with_output(&prompt, output_format)?,
+        CliAction::Review {
+            scope,
+            model,
+            output_format,
+            allowed_tools,
+            permission_mode,
+        } => LiveCli::new(model, true, allowed_tools, permission_mode)?
+            .run_turn_with_output(&build_review_prompt(scope.as_deref()), output_format)?,
         CliAction::Login { output_format } => run_login(output_format)?,
         CliAction::Logout { output_format } => run_logout(output_format)?,
         CliAction::Doctor { output_format } => run_doctor(output_format)?,
@@ -205,6 +232,18 @@ enum CliAction {
         commands: Vec<String>,
         output_format: CliOutputFormat,
     },
+    Resume {
+        session_ref: Option<String>,
+        output_format: CliOutputFormat,
+    },
+    Fork {
+        session_ref: Option<String>,
+        branch_name: Option<String>,
+        model: String,
+        allowed_tools: Option<AllowedToolSet>,
+        permission_mode: PermissionMode,
+        output_format: CliOutputFormat,
+    },
     Status {
         model: String,
         permission_mode: PermissionMode,
@@ -215,6 +254,13 @@ enum CliAction {
     },
     Prompt {
         prompt: String,
+        model: String,
+        output_format: CliOutputFormat,
+        allowed_tools: Option<AllowedToolSet>,
+        permission_mode: PermissionMode,
+    },
+    Review {
+        scope: Option<String>,
         model: String,
         output_format: CliOutputFormat,
         allowed_tools: Option<AllowedToolSet>,
@@ -405,10 +451,15 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
     if let Some(action) = parse_local_help_action(&rest) {
         return action;
     }
-    if let Some(action) =
-        parse_single_word_command_alias(&rest, &model, permission_mode_override, output_format)
-    {
-        return action;
+    if !matches!(
+        rest.first().map(String::as_str),
+        Some("resume" | "fork" | "review" | "exec")
+    ) {
+        if let Some(action) =
+            parse_single_word_command_alias(&rest, &model, permission_mode_override, output_format)
+        {
+            return action;
+        }
     }
 
     let permission_mode = permission_mode_override.unwrap_or_else(default_permission_mode);
@@ -428,10 +479,38 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
             args: join_optional_args(&rest[1..]),
             output_format,
         }),
+        "resume" => parse_resume_subcommand_args(&rest[1..], output_format),
+        "fork" => parse_fork_subcommand_args(
+            &rest[1..],
+            &model,
+            allowed_tools,
+            permission_mode,
+            output_format,
+        ),
+        "review" => Ok(CliAction::Review {
+            scope: join_optional_args(&rest[1..]),
+            model,
+            output_format,
+            allowed_tools,
+            permission_mode,
+        }),
         "system-prompt" => parse_system_prompt_args(&rest[1..], output_format),
         "login" => Ok(CliAction::Login { output_format }),
         "logout" => Ok(CliAction::Logout { output_format }),
         "init" => Ok(CliAction::Init { output_format }),
+        "exec" => {
+            let prompt = rest[1..].join(" ");
+            if prompt.trim().is_empty() {
+                return Err("exec requires a prompt string".to_string());
+            }
+            Ok(CliAction::Prompt {
+                prompt,
+                model,
+                output_format,
+                allowed_tools,
+                permission_mode,
+            })
+        }
         "prompt" => {
             let prompt = rest[1..].join(" ");
             if prompt.trim().is_empty() {
@@ -2064,6 +2143,71 @@ fn format_resume_report(session_path: &str, message_count: usize, turns: u32) ->
     )
 }
 
+fn run_resume_subcommand(
+    session_ref: Option<&str>,
+    output_format: CliOutputFormat,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if output_format == CliOutputFormat::Json {
+        return Err("interactive session resume only supports text output".into());
+    }
+
+    let selected = match session_ref {
+        Some(session_ref) => session_ref.to_string(),
+        None => {
+            let Some(selected) = prompt_for_resume_selection("")? else {
+                return Ok(());
+            };
+            selected
+        }
+    };
+
+    resume_session(Path::new(&selected), &[], output_format);
+    Ok(())
+}
+
+fn run_fork_subcommand(
+    session_ref: Option<&str>,
+    branch_name: Option<&str>,
+    model: String,
+    allowed_tools: Option<AllowedToolSet>,
+    permission_mode: PermissionMode,
+    output_format: CliOutputFormat,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if output_format == CliOutputFormat::Json {
+        return Err("interactive session fork only supports text output".into());
+    }
+
+    let selected = match session_ref {
+        Some(session_ref) => session_ref.to_string(),
+        None => {
+            let Some(selected) = prompt_for_resume_selection("")? else {
+                return Ok(());
+            };
+            selected
+        }
+    };
+
+    let handle = resolve_session_reference(&selected)?;
+    let (mut cli, _) = LiveCli::resume(
+        &handle.path,
+        model,
+        true,
+        allowed_tools,
+        permission_mode,
+    )?;
+    cli.handle_session_command(Some("fork"), branch_name)?;
+    run_repl_loop(cli, None)
+}
+
+fn build_review_prompt(scope: Option<&str>) -> String {
+    let target = scope.unwrap_or("the current workspace changes");
+    format!(
+        "Review {target}. Focus on bugs, risks, behavioral regressions, and missing tests. \
+Findings must come first, ordered by severity, with file references where possible. \
+Keep any summary brief and explicitly state if no findings are discovered."
+    )
+}
+
 fn format_resume_prelude(session_path: &str, session: &Session, turns: u32) -> String {
     let report = format_resume_report(session_path, session.messages.len(), turns);
     let history = render_resume_history(session);
@@ -2072,6 +2216,103 @@ fn format_resume_prelude(session_path: &str, session: &Session, turns: u32) -> S
     } else {
         format!("{report}\n\n{history}")
     }
+}
+
+fn parse_resume_subcommand_args(
+    args: &[String],
+    output_format: CliOutputFormat,
+) -> Result<CliAction, String> {
+    let session_ref = match args {
+        [flag] if is_help_flag(flag) => {
+            return Ok(CliAction::Help { output_format });
+        }
+        [] => None,
+        [flag] if flag == "--last" => Some(LATEST_SESSION_REFERENCE.to_string()),
+        [session_ref] => Some(session_ref.clone()),
+        _ => {
+            return Err(
+                "resume usage: claw resume [SESSION.jsonl|session-id|latest|--last]".to_string(),
+            )
+        }
+    };
+
+    Ok(CliAction::Resume {
+        session_ref,
+        output_format,
+    })
+}
+
+fn parse_fork_subcommand_args(
+    args: &[String],
+    model: &str,
+    allowed_tools: Option<AllowedToolSet>,
+    permission_mode: PermissionMode,
+    output_format: CliOutputFormat,
+) -> Result<CliAction, String> {
+    let (session_ref, branch_name) = match args {
+        [flag] if is_help_flag(flag) => {
+            return Ok(CliAction::Help { output_format });
+        }
+        [] => (None, None),
+        [flag] if flag == "--last" => (Some(LATEST_SESSION_REFERENCE.to_string()), None),
+        [flag, branch_name] if flag == "--last" => {
+            (Some(LATEST_SESSION_REFERENCE.to_string()), Some(branch_name.clone()))
+        }
+        [single_arg] => {
+            if looks_like_session_reference(single_arg) {
+                (Some(single_arg.clone()), None)
+            } else {
+                (None, Some(single_arg.clone()))
+            }
+        }
+        [session_ref, branch_name] => (Some(session_ref.clone()), Some(branch_name.clone())),
+        _ => {
+            return Err(
+                "fork usage: claw fork [SESSION.jsonl|session-id|latest|--last] [branch-name]"
+                    .to_string(),
+            )
+        }
+    };
+
+    Ok(CliAction::Fork {
+        session_ref,
+        branch_name,
+        model: model.to_string(),
+        allowed_tools,
+        permission_mode,
+        output_format,
+    })
+}
+
+fn looks_like_session_reference(value: &str) -> bool {
+    if SESSION_REFERENCE_ALIASES
+        .iter()
+        .any(|alias| value.eq_ignore_ascii_case(alias))
+    {
+        return true;
+    }
+
+    let direct = PathBuf::from(value);
+    if direct.exists() {
+        return true;
+    }
+
+    if direct.extension().is_some() || direct.components().count() > 1 {
+        return true;
+    }
+
+    managed_session_exists(value)
+}
+
+fn managed_session_exists(session_id: &str) -> bool {
+    let Ok(cwd) = env::current_dir() else {
+        return false;
+    };
+    let sessions_dir = cwd.join(".claw").join("sessions");
+    [PRIMARY_SESSION_EXTENSION, LEGACY_SESSION_EXTENSION]
+        .into_iter()
+        .map(|extension| sessions_dir.join(format!("{session_id}.{extension}")))
+        .any(|path| path.exists())
 }
 
 fn render_resume_history(session: &Session) -> String {
@@ -2158,6 +2399,18 @@ fn format_rename_report(previous_name: Option<&str>, current_name: Option<&str>,
   Usage            /rename <name>"
         )
     }
+}
+
+fn format_repl_prompt_header(display_name: Option<&str>) -> String {
+    let Some(display_name) = display_name else {
+        return input::REPL_PROMPT_HEADER.to_string();
+    };
+    let session_name = display_name.split_whitespace().collect::<Vec<_>>().join(" ");
+    format!(
+        "{}\n\x1b[2m  Session: {}\x1b[0m",
+        input::REPL_PROMPT_HEADER,
+        session_name
+    )
 }
 
 fn render_resume_usage() -> String {
@@ -4176,7 +4429,7 @@ fn run_repl_loop(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut editor =
         input::LineEditor::with_header(
-            Some(input::REPL_PROMPT_HEADER),
+            Some(format_repl_prompt_header(cli.runtime.session().display_name())),
             input::REPL_PROMPT,
             cli.repl_completion_candidates().unwrap_or_default(),
         );
@@ -4186,6 +4439,9 @@ fn run_repl_loop(
     println!("{}", cli.startup_banner());
 
     loop {
+        editor.set_prompt_header(Some(format_repl_prompt_header(
+            cli.runtime.session().display_name(),
+        )));
         editor.set_completions(cli.repl_completion_candidates().unwrap_or_default());
         match editor.read_line()? {
             input::ReadOutcome::Submit(input) => {
@@ -7036,6 +7292,20 @@ fn print_help_to(out: &mut impl Write) -> io::Result<()> {
         out,
         "      Resume a saved session in the REPL, or run resume-safe slash commands directly"
     )?;
+    writeln!(
+        out,
+        "  claw resume [SESSION.jsonl|session-id|latest|--last]"
+    )?;
+    writeln!(out, "      Codex-style interactive resume command")?;
+    writeln!(
+        out,
+        "  claw fork [SESSION.jsonl|session-id|latest|--last] [branch-name]"
+    )?;
+    writeln!(out, "      Codex-style session fork command")?;
+    writeln!(out, "  claw review [scope]")?;
+    writeln!(out, "      Run a non-interactive code review prompt")?;
+    writeln!(out, "  claw exec TEXT")?;
+    writeln!(out, "      Alias for one-shot non-interactive prompt mode")?;
     writeln!(out, "  claw help")?;
     writeln!(out, "      Alias for --help")?;
     writeln!(out, "  claw version")?;
@@ -7161,11 +7431,12 @@ mod tests {
         format_compact_report, format_cost_report, format_internal_prompt_progress_line,
         format_issue_report, format_model_report, format_model_switch_report,
         format_permissions_report, format_permissions_switch_report, format_pr_report,
-        format_rename_report, format_resume_prelude, format_resume_report, format_status_report,
+        format_rename_report, format_repl_prompt_header, format_resume_prelude,
+        format_resume_report, format_status_report,
         format_tool_call_start, format_tool_result, format_ultraplan_report,
         format_unknown_slash_command,
         format_unknown_slash_command_message, format_user_visible_api_error,
-        normalize_permission_mode, parse_args, parse_git_status_branch,
+        default_model_for_current_dir, normalize_permission_mode, parse_args, parse_git_status_branch,
         parse_git_status_metadata_for, parse_git_workspace_summary, permission_policy,
         print_help_to, push_output_block, render_config_report, render_diff_report,
         render_diff_report_for, render_memory_report, render_repl_help, render_resume_history,
@@ -7176,7 +7447,7 @@ mod tests {
         slash_command_completion_candidates_with_sessions, status_context, validate_no_args,
         write_mcp_server_fixture, CliAction, CliOutputFormat, CliToolExecutor, GitWorkspaceSummary,
         InternalPromptProgressEvent, InternalPromptProgressState, LiveCli, LocalHelpTopic,
-        ManagedSessionSummary,
+        ManagedSessionSummary, LATEST_SESSION_REFERENCE,
         SlashCommand, StatusUsage, DEFAULT_MODEL,
     };
     use api::{ApiError, MessageResponse, OutputContentBlock, Usage};
@@ -7308,6 +7579,21 @@ mod tests {
         }
     }
 
+    fn remove_dir_all_with_retry(path: &Path) {
+        for _ in 0..10 {
+            match std::fs::remove_dir_all(path) {
+                Ok(()) => return,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+                Err(_) => std::thread::sleep(Duration::from_millis(20)),
+            }
+        }
+        if cfg!(windows) {
+            let _ = std::fs::remove_dir_all(path);
+        } else {
+            std::fs::remove_dir_all(path).expect("workspace should clean up");
+        }
+    }
+
     fn write_plugin_fixture(root: &Path, name: &str, include_hooks: bool, include_lifecycle: bool) {
         fs::create_dir_all(root.join(".claude-plugin")).expect("manifest dir");
         if include_hooks {
@@ -7354,10 +7640,11 @@ mod tests {
     fn defaults_to_repl_when_no_args() {
         let _guard = env_lock();
         std::env::remove_var("RUSTY_CLAUDE_PERMISSION_MODE");
+        let configured_model = default_model_for_current_dir();
         assert_eq!(
             parse_args(&[]).expect("args should parse"),
             CliAction::Repl {
-                model: DEFAULT_MODEL.to_string(),
+                model: configured_model,
                 allowed_tools: None,
                 permission_mode: PermissionMode::DangerFullAccess,
             }
@@ -7436,6 +7723,7 @@ mod tests {
     fn parses_prompt_subcommand() {
         let _guard = env_lock();
         std::env::remove_var("RUSTY_CLAUDE_PERMISSION_MODE");
+        let configured_model = default_model_for_current_dir();
         let args = vec![
             "prompt".to_string(),
             "hello".to_string(),
@@ -7445,7 +7733,7 @@ mod tests {
             parse_args(&args).expect("args should parse"),
             CliAction::Prompt {
                 prompt: "hello world".to_string(),
-                model: DEFAULT_MODEL.to_string(),
+                model: configured_model,
                 output_format: CliOutputFormat::Text,
                 allowed_tools: None,
                 permission_mode: PermissionMode::DangerFullAccess,
@@ -7524,11 +7812,13 @@ mod tests {
 
     #[test]
     fn parses_permission_mode_flag() {
+        let _guard = env_lock();
+        let configured_model = default_model_for_current_dir();
         let args = vec!["--permission-mode=read-only".to_string()];
         assert_eq!(
             parse_args(&args).expect("args should parse"),
             CliAction::Repl {
-                model: DEFAULT_MODEL.to_string(),
+                model: configured_model,
                 allowed_tools: None,
                 permission_mode: PermissionMode::ReadOnly,
             }
@@ -7539,6 +7829,7 @@ mod tests {
     fn parses_allowed_tools_flags_with_aliases_and_lists() {
         let _guard = env_lock();
         std::env::remove_var("RUSTY_CLAUDE_PERMISSION_MODE");
+        let configured_model = default_model_for_current_dir();
         let args = vec![
             "--allowedTools".to_string(),
             "read,glob".to_string(),
@@ -7547,7 +7838,7 @@ mod tests {
         assert_eq!(
             parse_args(&args).expect("args should parse"),
             CliAction::Repl {
-                model: DEFAULT_MODEL.to_string(),
+                model: configured_model,
                 allowed_tools: Some(
                     ["glob_search", "read_file", "write_file"]
                         .into_iter()
@@ -7643,6 +7934,113 @@ mod tests {
     }
 
     #[test]
+    fn parses_codex_style_resume_and_fork_subcommands() {
+        let _guard = env_lock();
+        std::env::remove_var("RUSTY_CLAUDE_PERMISSION_MODE");
+        let configured_model = default_model_for_current_dir();
+
+        assert_eq!(
+            parse_args(&["resume".to_string()]).expect("resume should parse"),
+            CliAction::Resume {
+                session_ref: None,
+                output_format: CliOutputFormat::Text,
+            }
+        );
+        assert_eq!(
+            parse_args(&["resume".to_string(), "--last".to_string()])
+                .expect("resume --last should parse"),
+            CliAction::Resume {
+                session_ref: Some(LATEST_SESSION_REFERENCE.to_string()),
+                output_format: CliOutputFormat::Text,
+            }
+        );
+        assert_eq!(
+            parse_args(&[
+                "fork".to_string(),
+                "session-123".to_string(),
+                "feature-branch".to_string(),
+            ])
+            .expect("fork should parse"),
+            CliAction::Fork {
+                session_ref: Some("session-123".to_string()),
+                branch_name: Some("feature-branch".to_string()),
+                model: configured_model,
+                allowed_tools: None,
+                permission_mode: PermissionMode::DangerFullAccess,
+                output_format: CliOutputFormat::Text,
+            }
+        );
+    }
+
+    #[test]
+    fn fork_single_arg_prefers_branch_name_when_session_is_unknown() {
+        let _guard = env_lock();
+        std::env::remove_var("RUSTY_CLAUDE_PERMISSION_MODE");
+        let configured_model = default_model_for_current_dir();
+
+        assert_eq!(
+            parse_args(&["fork".to_string(), "feature-branch".to_string()])
+                .expect("fork branch shorthand should parse"),
+            CliAction::Fork {
+                session_ref: None,
+                branch_name: Some("feature-branch".to_string()),
+                model: configured_model,
+                allowed_tools: None,
+                permission_mode: PermissionMode::DangerFullAccess,
+                output_format: CliOutputFormat::Text,
+            }
+        );
+    }
+
+    #[test]
+    fn resume_and_fork_subcommand_help_route_to_help_output() {
+        assert_eq!(
+            parse_args(&["resume".to_string(), "--help".to_string()])
+                .expect("resume help should parse"),
+            CliAction::Help {
+                output_format: CliOutputFormat::Text,
+            }
+        );
+        assert_eq!(
+            parse_args(&["fork".to_string(), "--help".to_string()])
+                .expect("fork help should parse"),
+            CliAction::Help {
+                output_format: CliOutputFormat::Text,
+            }
+        );
+    }
+
+    #[test]
+    fn parses_exec_and_review_subcommands() {
+        let _guard = env_lock();
+        std::env::remove_var("RUSTY_CLAUDE_PERMISSION_MODE");
+        let configured_model = default_model_for_current_dir();
+
+        assert_eq!(
+            parse_args(&["exec".to_string(), "hello".to_string(), "world".to_string()])
+                .expect("exec should parse"),
+            CliAction::Prompt {
+                prompt: "hello world".to_string(),
+                model: configured_model.clone(),
+                output_format: CliOutputFormat::Text,
+                allowed_tools: None,
+                permission_mode: PermissionMode::DangerFullAccess,
+            }
+        );
+        assert_eq!(
+            parse_args(&["review".to_string(), "runtime".to_string(), "crate".to_string()])
+                .expect("review should parse"),
+            CliAction::Review {
+                scope: Some("runtime crate".to_string()),
+                model: configured_model,
+                output_format: CliOutputFormat::Text,
+                allowed_tools: None,
+                permission_mode: PermissionMode::DangerFullAccess,
+            }
+        );
+    }
+
+    #[test]
     fn local_command_help_flags_stay_on_the_local_parser_path() {
         assert_eq!(
             parse_args(&["status".to_string(), "--help".to_string()])
@@ -7665,6 +8063,7 @@ mod tests {
     fn parses_single_word_command_aliases_without_falling_back_to_prompt_mode() {
         let _guard = env_lock();
         std::env::remove_var("RUSTY_CLAUDE_PERMISSION_MODE");
+        let configured_model = default_model_for_current_dir();
         assert_eq!(
             parse_args(&["help".to_string()]).expect("help should parse"),
             CliAction::Help {
@@ -7680,7 +8079,7 @@ mod tests {
         assert_eq!(
             parse_args(&["status".to_string()]).expect("status should parse"),
             CliAction::Status {
-                model: DEFAULT_MODEL.to_string(),
+                model: configured_model,
                 permission_mode: PermissionMode::DangerFullAccess,
                 output_format: CliOutputFormat::Text,
             }
@@ -7728,12 +8127,13 @@ mod tests {
     fn multi_word_prompt_still_uses_shorthand_prompt_mode() {
         let _guard = env_lock();
         std::env::remove_var("RUSTY_CLAUDE_PERMISSION_MODE");
+        let configured_model = default_model_for_current_dir();
         assert_eq!(
             parse_args(&["help".to_string(), "me".to_string(), "debug".to_string()])
                 .expect("prompt shorthand should still work"),
             CliAction::Prompt {
                 prompt: "help me debug".to_string(),
-                model: DEFAULT_MODEL.to_string(),
+                model: configured_model,
                 output_format: CliOutputFormat::Text,
                 allowed_tools: None,
                 permission_mode: PermissionMode::DangerFullAccess,
@@ -8005,6 +8405,18 @@ mod tests {
     }
 
     #[test]
+    fn top_level_help_mentions_codex_style_commands() {
+        let mut help = Vec::new();
+        print_help_to(&mut help).expect("help should render");
+        let help = String::from_utf8(help).expect("help should be utf8");
+
+        assert!(help.contains("claw resume [SESSION.jsonl|session-id|latest|--last]"));
+        assert!(help.contains("claw fork [SESSION.jsonl|session-id|latest|--last] [branch-name]"));
+        assert!(help.contains("claw review [scope]"));
+        assert!(help.contains("claw exec TEXT"));
+    }
+
+    #[test]
     fn completion_candidates_include_workflow_shortcuts_and_dynamic_sessions() {
         let completions = slash_command_completion_candidates_with_sessions(
             "sonnet",
@@ -8128,6 +8540,20 @@ mod tests {
         assert!(usage.contains("Session name"));
         assert!(usage.contains("Current name     <unnamed>"));
         assert!(usage.contains("Usage            /rename <name>"));
+    }
+
+    #[test]
+    fn repl_prompt_header_includes_active_session_name() {
+        let header = format_repl_prompt_header(Some("Roadmap planning"));
+        assert!(header.contains("You"));
+        assert!(header.contains("Session: Roadmap planning"));
+    }
+
+    #[test]
+    fn repl_prompt_header_collapses_session_whitespace() {
+        let header = format_repl_prompt_header(Some("  Alpha   \n  Beta  "));
+        assert!(header.contains("Session: Alpha Beta"));
+        assert!(!header.contains("Alpha   \n"));
     }
 
     #[test]
@@ -8592,73 +9018,67 @@ UU conflicted.rs",
 
     #[test]
     fn managed_sessions_default_to_jsonl_and_resolve_legacy_json() {
-        let _guard = cwd_lock().lock().expect("cwd lock");
         let workspace = temp_workspace("session-resolution");
         std::fs::create_dir_all(&workspace).expect("workspace should create");
-        let previous = std::env::current_dir().expect("cwd");
-        std::env::set_current_dir(&workspace).expect("switch cwd");
+        with_current_dir(&workspace, || {
+            let handle = create_managed_session_handle("session-alpha").expect("jsonl handle");
+            assert!(handle.path.ends_with("session-alpha.jsonl"));
 
-        let handle = create_managed_session_handle("session-alpha").expect("jsonl handle");
-        assert!(handle.path.ends_with("session-alpha.jsonl"));
+            let legacy_path = workspace.join(".claw/sessions/legacy.json");
+            std::fs::create_dir_all(
+                legacy_path
+                    .parent()
+                    .expect("legacy path should have parent directory"),
+            )
+            .expect("session dir should exist");
+            Session::new()
+                .with_persistence_path(legacy_path.clone())
+                .save_to_path(&legacy_path)
+                .expect("legacy session should save");
 
-        let legacy_path = workspace.join(".claw/sessions/legacy.json");
-        std::fs::create_dir_all(
-            legacy_path
-                .parent()
-                .expect("legacy path should have parent directory"),
-        )
-        .expect("session dir should exist");
-        Session::new()
-            .with_persistence_path(legacy_path.clone())
-            .save_to_path(&legacy_path)
-            .expect("legacy session should save");
-
-        let resolved = resolve_session_reference("legacy").expect("legacy session should resolve");
-        assert_eq!(
-            resolved
-                .path
-                .canonicalize()
-                .expect("resolved path should exist"),
-            legacy_path
-                .canonicalize()
-                .expect("legacy path should exist")
-        );
-
-        std::env::set_current_dir(previous).expect("restore cwd");
-        std::fs::remove_dir_all(workspace).expect("workspace should clean up");
+            let resolved =
+                resolve_session_reference("legacy").expect("legacy session should resolve");
+            assert_eq!(
+                resolved
+                    .path
+                    .canonicalize()
+                    .expect("resolved path should exist"),
+                legacy_path
+                    .canonicalize()
+                    .expect("legacy path should exist")
+            );
+        });
+        remove_dir_all_with_retry(&workspace);
     }
 
     #[test]
     fn latest_session_alias_resolves_most_recent_managed_session() {
-        let _guard = cwd_lock().lock().expect("cwd lock");
         let workspace = temp_workspace("latest-session-alias");
         std::fs::create_dir_all(&workspace).expect("workspace should create");
-        let previous = std::env::current_dir().expect("cwd");
-        std::env::set_current_dir(&workspace).expect("switch cwd");
+        with_current_dir(&workspace, || {
+            let older = create_managed_session_handle("session-older").expect("older handle");
+            Session::new()
+                .with_persistence_path(older.path.clone())
+                .save_to_path(&older.path)
+                .expect("older session should save");
+            std::thread::sleep(Duration::from_millis(20));
+            let newer = create_managed_session_handle("session-newer").expect("newer handle");
+            Session::new()
+                .with_persistence_path(newer.path.clone())
+                .save_to_path(&newer.path)
+                .expect("newer session should save");
 
-        let older = create_managed_session_handle("session-older").expect("older handle");
-        Session::new()
-            .with_persistence_path(older.path.clone())
-            .save_to_path(&older.path)
-            .expect("older session should save");
-        std::thread::sleep(Duration::from_millis(20));
-        let newer = create_managed_session_handle("session-newer").expect("newer handle");
-        Session::new()
-            .with_persistence_path(newer.path.clone())
-            .save_to_path(&newer.path)
-            .expect("newer session should save");
-
-        let resolved = resolve_session_reference("latest").expect("latest session should resolve");
-        assert_eq!(
-            resolved
-                .path
-                .canonicalize()
-                .expect("resolved path should exist"),
-            newer.path.canonicalize().expect("newer path should exist")
-        );
-
-        std::env::set_current_dir(previous).expect("restore cwd");
-        std::fs::remove_dir_all(workspace).expect("workspace should clean up");
+            let resolved =
+                resolve_session_reference("latest").expect("latest session should resolve");
+            assert_eq!(
+                resolved
+                    .path
+                    .canonicalize()
+                    .expect("resolved path should exist"),
+                newer.path.canonicalize().expect("newer path should exist")
+            );
+        });
+        remove_dir_all_with_retry(&workspace);
     }
 
     #[test]
@@ -9168,23 +9588,22 @@ UU conflicted.rs",
         fs::create_dir_all(&workspace).expect("workspace");
         let script_path = workspace.join("fixture-mcp.py");
         write_mcp_server_fixture(&script_path);
+        let python = if cfg!(windows) { "py" } else { "python3" };
         fs::write(
             config_home.join("settings.json"),
-            format!(
-                r#"{{
-                  "mcpServers": {{
-                    "alpha": {{
-                      "command": "python3",
-                      "args": ["{}"]
-                    }},
-                    "broken": {{
-                      "command": "python3",
-                      "args": ["-c", "import sys; sys.exit(0)"]
-                    }}
-                  }}
-                }}"#,
-                script_path.to_string_lossy()
-            ),
+            json!({
+                "mcpServers": {
+                    "alpha": {
+                        "command": python,
+                        "args": [script_path.display().to_string()]
+                    },
+                    "broken": {
+                        "command": python,
+                        "args": ["-c", "import sys; sys.exit(0)"]
+                    }
+                }
+            })
+            .to_string(),
         )
         .expect("write mcp settings");
 
@@ -9329,6 +9748,7 @@ UU conflicted.rs",
         let _ = fs::remove_dir_all(workspace);
     }
 
+    #[cfg(unix)]
     #[test]
     fn build_runtime_runs_plugin_lifecycle_init_and_shutdown() {
         let config_home = temp_dir();

@@ -200,8 +200,9 @@ fn prepare_command(
         return prepared;
     }
 
-    let mut prepared = Command::new("sh");
-    prepared.arg("-lc").arg(command).current_dir(cwd);
+    let mut prepared = platform_shell_command();
+    platform_shell_args(&mut prepared, command);
+    prepared.current_dir(cwd);
     if sandbox_status.filesystem_active {
         prepared.env("HOME", cwd.join(".sandbox-home"));
         prepared.env("TMPDIR", cwd.join(".sandbox-tmp"));
@@ -227,8 +228,9 @@ fn prepare_tokio_command(
         return prepared;
     }
 
-    let mut prepared = TokioCommand::new("sh");
-    prepared.arg("-lc").arg(command).current_dir(cwd);
+    let mut prepared = platform_tokio_shell_command();
+    platform_tokio_shell_args(&mut prepared, command);
+    prepared.current_dir(cwd);
     if sandbox_status.filesystem_active {
         prepared.env("HOME", cwd.join(".sandbox-home"));
         prepared.env("TMPDIR", cwd.join(".sandbox-tmp"));
@@ -241,6 +243,46 @@ fn prepare_sandbox_dirs(cwd: &std::path::Path) {
     let _ = std::fs::create_dir_all(cwd.join(".sandbox-tmp"));
 }
 
+#[cfg(windows)]
+fn platform_shell_command() -> Command {
+    Command::new("cmd")
+}
+
+#[cfg(not(windows))]
+fn platform_shell_command() -> Command {
+    Command::new("sh")
+}
+
+#[cfg(windows)]
+fn platform_shell_args(command: &mut Command, script: &str) {
+    command.arg("/C").arg(script);
+}
+
+#[cfg(not(windows))]
+fn platform_shell_args(command: &mut Command, script: &str) {
+    command.arg("-lc").arg(script);
+}
+
+#[cfg(windows)]
+fn platform_tokio_shell_command() -> TokioCommand {
+    TokioCommand::new("cmd")
+}
+
+#[cfg(not(windows))]
+fn platform_tokio_shell_command() -> TokioCommand {
+    TokioCommand::new("sh")
+}
+
+#[cfg(windows)]
+fn platform_tokio_shell_args(command: &mut TokioCommand, script: &str) {
+    command.arg("/C").arg(script);
+}
+
+#[cfg(not(windows))]
+fn platform_tokio_shell_args(command: &mut TokioCommand, script: &str) {
+    command.arg("-lc").arg(script);
+}
+
 #[cfg(test)]
 mod tests {
     use super::{execute_bash, BashCommandInput};
@@ -249,7 +291,7 @@ mod tests {
     #[test]
     fn executes_simple_command() {
         let output = execute_bash(BashCommandInput {
-            command: String::from("printf 'hello'"),
+            command: String::from("echo hello"),
             timeout: Some(1_000),
             description: None,
             run_in_background: Some(false),
@@ -261,7 +303,7 @@ mod tests {
         })
         .expect("bash command should execute");
 
-        assert_eq!(output.stdout, "hello");
+        assert_eq!(output.stdout.trim(), "hello");
         assert!(!output.interrupted);
         assert!(output.sandbox_status.is_some());
     }
@@ -269,7 +311,7 @@ mod tests {
     #[test]
     fn disables_sandbox_when_requested() {
         let output = execute_bash(BashCommandInput {
-            command: String::from("printf 'hello'"),
+            command: String::from("echo hello"),
             timeout: Some(1_000),
             description: None,
             run_in_background: Some(false),

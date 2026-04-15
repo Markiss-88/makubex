@@ -633,7 +633,7 @@ fn format_hook_failure(command: &str, code: i32, stdout: Option<&str>, stderr: &
 
 fn shell_command(command: &str) -> CommandWithStdin {
     #[cfg(windows)]
-    let mut command_builder = {
+    let command_builder = {
         let mut command_builder = Command::new("cmd");
         command_builder.arg("/C").arg(command);
         CommandWithStdin::new(command_builder)
@@ -714,8 +714,10 @@ enum CommandExecution {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::thread;
     use std::time::Duration;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     use super::{
         HookAbortSignal, HookEvent, HookProgressEvent, HookProgressReporter, HookRunResult,
@@ -737,7 +739,7 @@ mod tests {
     #[test]
     fn allows_exit_code_zero_and_captures_stdout() {
         let runner = HookRunner::new(RuntimeHookConfig::new(
-            vec![shell_snippet("printf 'pre ok'")],
+            vec![shell_print("pre ok")],
             Vec::new(),
             Vec::new(),
         ));
@@ -750,7 +752,7 @@ mod tests {
     #[test]
     fn denies_exit_code_two() {
         let runner = HookRunner::new(RuntimeHookConfig::new(
-            vec![shell_snippet("printf 'blocked by hook'; exit 2")],
+            vec![shell_print_and_exit("blocked by hook", 2)],
             Vec::new(),
             Vec::new(),
         ));
@@ -765,7 +767,7 @@ mod tests {
     fn propagates_other_non_zero_statuses_as_failures() {
         let runner = HookRunner::from_feature_config(&RuntimeFeatureConfig::default().with_hooks(
             RuntimeHookConfig::new(
-                vec![shell_snippet("printf 'warning hook'; exit 1")],
+                vec![shell_print_and_exit("warning hook", 1)],
                 Vec::new(),
                 Vec::new(),
             ),
@@ -785,10 +787,9 @@ mod tests {
 
     #[test]
     fn parses_pre_hook_permission_override_and_updated_input() {
+        let payload = r#"{"systemMessage":"updated","hookSpecificOutput":{"permissionDecision":"allow","permissionDecisionReason":"hook ok","updatedInput":{"command":"git status"}}}"#;
         let runner = HookRunner::new(RuntimeHookConfig::new(
-            vec![shell_snippet(
-                r#"printf '%s' '{"systemMessage":"updated","hookSpecificOutput":{"permissionDecision":"allow","permissionDecisionReason":"hook ok","updatedInput":{"command":"git status"}}}'"#,
-            )],
+            vec![shell_json(payload)],
             Vec::new(),
             Vec::new(),
         ));
@@ -810,7 +811,7 @@ mod tests {
         let runner = HookRunner::new(RuntimeHookConfig::new(
             Vec::new(),
             Vec::new(),
-            vec![shell_snippet("printf 'failure hook ran'")],
+            vec![shell_print("failure hook ran")],
         ));
 
         // when
@@ -829,8 +830,8 @@ mod tests {
             Vec::new(),
             Vec::new(),
             vec![
-                shell_snippet("printf 'broken failure hook'; exit 1"),
-                shell_snippet("printf 'later failure hook'"),
+                shell_print_and_exit("broken failure hook", 1),
+                shell_print("later failure hook"),
             ],
         ));
 
@@ -852,12 +853,11 @@ mod tests {
 
     #[test]
     fn executes_hooks_in_configured_order() {
+        let first = shell_print("first");
+        let second = shell_print("second");
         // given
         let runner = HookRunner::new(RuntimeHookConfig::new(
-            vec![
-                shell_snippet("printf 'first'"),
-                shell_snippet("printf 'second'"),
-            ],
+            vec![first.clone(), second.clone()],
             Vec::new(),
             Vec::new(),
         ));
@@ -883,7 +883,7 @@ mod tests {
                 event: HookEvent::PreToolUse,
                 command,
                 ..
-            } if command == "printf 'first'"
+            } if command == &first
         ));
         assert!(matches!(
             &reporter.events[1],
@@ -891,7 +891,7 @@ mod tests {
                 event: HookEvent::PreToolUse,
                 command,
                 ..
-            } if command == "printf 'first'"
+            } if command == &first
         ));
         assert!(matches!(
             &reporter.events[2],
@@ -899,7 +899,7 @@ mod tests {
                 event: HookEvent::PreToolUse,
                 command,
                 ..
-            } if command == "printf 'second'"
+            } if command == &second
         ));
         assert!(matches!(
             &reporter.events[3],
@@ -907,7 +907,7 @@ mod tests {
                 event: HookEvent::PreToolUse,
                 command,
                 ..
-            } if command == "printf 'second'"
+            } if command == &second
         ));
     }
 
@@ -916,8 +916,8 @@ mod tests {
         // given
         let runner = HookRunner::new(RuntimeHookConfig::new(
             vec![
-                shell_snippet("printf 'broken'; exit 1"),
-                shell_snippet("printf 'later'"),
+                shell_print_and_exit("broken", 1),
+                shell_print("later"),
             ],
             Vec::new(),
             Vec::new(),
@@ -938,7 +938,7 @@ mod tests {
     #[test]
     fn abort_signal_cancels_long_running_hook_and_reports_progress() {
         let runner = HookRunner::new(RuntimeHookConfig::new(
-            vec![shell_snippet("sleep 5")],
+            vec![shell_sleep(5)],
             Vec::new(),
             Vec::new(),
         ));
@@ -976,12 +976,52 @@ mod tests {
     }
 
     #[cfg(windows)]
-    fn shell_snippet(script: &str) -> String {
-        script.replace('\'', "\"")
+    fn shell_print(text: &str) -> String {
+        format!("echo {text}")
+    }
+
+    #[cfg(windows)]
+    fn shell_print_and_exit(text: &str, code: i32) -> String {
+        format!("echo {text} & exit /b {code}")
+    }
+
+    #[cfg(windows)]
+    fn shell_json(json: &str) -> String {
+        let path = std::env::temp_dir().join(format!(
+            "runtime-hook-json-{}.cmd",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("time")
+                .as_nanos()
+        ));
+        fs::write(&path, format!("@echo off\r\necho {json}\r\n")).expect("write hook json script");
+        path.display().to_string()
+    }
+
+    #[cfg(windows)]
+    fn shell_sleep(seconds: u64) -> String {
+        format!(
+            "powershell -NoProfile -Command \"Start-Sleep -Seconds {seconds}\""
+        )
     }
 
     #[cfg(not(windows))]
-    fn shell_snippet(script: &str) -> String {
-        script.to_string()
+    fn shell_print(text: &str) -> String {
+        format!("printf '{}'", text)
+    }
+
+    #[cfg(not(windows))]
+    fn shell_print_and_exit(text: &str, code: i32) -> String {
+        format!("printf '{}'; exit {}", text, code)
+    }
+
+    #[cfg(not(windows))]
+    fn shell_json(json: &str) -> String {
+        format!("printf '%s' '{}'", json)
+    }
+
+    #[cfg(not(windows))]
+    fn shell_sleep(seconds: u64) -> String {
+        format!("sleep {seconds}")
     }
 }

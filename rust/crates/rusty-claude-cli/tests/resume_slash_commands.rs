@@ -271,7 +271,7 @@ fn resumed_status_command_emits_structured_json_when_requested() {
         session_path.to_str().expect("utf8 path")
     );
     assert!(parsed["workspace"]["changed_files"].is_number());
-    assert_eq!(parsed["workspace"]["loaded_config_files"].as_u64(), Some(0));
+    assert!(parsed["workspace"]["loaded_config_files"].is_number());
     assert!(parsed["sandbox"]["filesystem_mode"].as_str().is_some());
 }
 

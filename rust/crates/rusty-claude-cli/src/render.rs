@@ -288,19 +288,20 @@ impl TerminalRenderer {
             Event::Start(Tag::Heading { level, .. }) => {
                 Self::start_heading(state, level as u8, output);
             }
-            Event::End(TagEnd::Paragraph) => output.push_str("\n\n"),
+            Event::End(TagEnd::Paragraph) => Self::ensure_blank_line(output),
             Event::Start(Tag::BlockQuote(..)) => self.start_quote(state, output),
             Event::End(TagEnd::BlockQuote(..)) => {
                 state.quote = state.quote.saturating_sub(1);
-                output.push('\n');
+                Self::ensure_blank_line(output);
             }
             Event::End(TagEnd::Heading(..)) => {
                 state.heading_level = None;
-                output.push_str("\n\n");
+                Self::ensure_blank_line(output);
             }
-            Event::End(TagEnd::Item) | Event::SoftBreak | Event::HardBreak => {
+            Event::End(TagEnd::Item) | Event::HardBreak => {
                 state.append_raw(output, "\n");
             }
+            Event::SoftBreak => state.append_raw(output, " "),
             Event::Start(Tag::List(first_item)) => {
                 let kind = match first_item {
                     Some(index) => ListKind::Ordered { next_index: index },
@@ -310,7 +311,9 @@ impl TerminalRenderer {
             }
             Event::End(TagEnd::List(..)) => {
                 state.list_stack.pop();
-                output.push('\n');
+                if state.list_stack.is_empty() {
+                    Self::ensure_blank_line(output);
+                }
             }
             Event::Start(Tag::Item) => Self::start_item(state, output),
             Event::Start(Tag::CodeBlock(kind)) => {
@@ -337,7 +340,10 @@ impl TerminalRenderer {
                     format!("{}", format!("`{code}`").with(self.color_theme.inline_code));
                 state.append_raw(output, &rendered);
             }
-            Event::Rule => output.push_str("---\n"),
+            Event::Rule => {
+                Self::ensure_blank_line(output);
+                output.push_str("---\n\n");
+            }
             Event::Text(text) => {
                 self.push_text(text.as_ref(), state, output, code_buffer, *in_code_block);
             }
@@ -428,8 +434,18 @@ impl TerminalRenderer {
 
     fn start_heading(state: &mut RenderState, level: u8, output: &mut String) {
         state.heading_level = Some(level);
-        if !output.is_empty() {
+        Self::ensure_blank_line(output);
+        let _ = write!(output, "{} ", "#".repeat(level as usize));
+    }
+
+    fn ensure_blank_line(output: &mut String) {
+        if output.is_empty() || output.ends_with("\n\n") {
+            return;
+        }
+        if output.ends_with('\n') {
             output.push('\n');
+        } else {
+            output.push_str("\n\n");
         }
     }
 
@@ -656,12 +672,56 @@ fn find_stream_safe_boundary(markdown: &str) -> Option<usize> {
             continue;
         }
 
-        if trimmed.is_empty() {
+        if trimmed.is_empty() || (line.ends_with('\n') && is_structural_line(trimmed)) {
             last_boundary = Some(offset + line.len());
         }
     }
 
-    last_boundary
+    last_boundary.or_else(|| find_sentence_boundary(markdown))
+}
+
+fn is_structural_line(trimmed: &str) -> bool {
+    trimmed.starts_with('#')
+        || trimmed.starts_with("> ")
+        || trimmed.starts_with("- ")
+        || trimmed.starts_with("* ")
+        || is_ordered_list_line(trimmed)
+}
+
+fn is_ordered_list_line(trimmed: &str) -> bool {
+    let digits = trimmed
+        .chars()
+        .take_while(|ch| ch.is_ascii_digit())
+        .count();
+    digits > 0 && trimmed[digits..].starts_with(". ")
+}
+
+fn find_sentence_boundary(markdown: &str) -> Option<usize> {
+    if markdown.len() < 160 {
+        return None;
+    }
+
+    let mut candidate = None;
+    for (index, ch) in markdown.char_indices() {
+        if !matches!(ch, '.' | '!' | '?' | ':' | ';') {
+            continue;
+        }
+
+        let mut boundary = index + ch.len_utf8();
+        for next in markdown[boundary..].chars() {
+            if next.is_whitespace() {
+                boundary += next.len_utf8();
+                continue;
+            }
+            break;
+        }
+
+        if boundary > index + ch.len_utf8() {
+            candidate = Some(boundary);
+        }
+    }
+
+    candidate
 }
 
 fn visible_width(input: &str) -> usize {
@@ -776,6 +836,29 @@ mod tests {
             .push(&renderer, "```\n")
             .expect("closed code fence flushes");
         assert!(strip_ansi(&code).contains("fn main()"));
+    }
+
+    #[test]
+    fn soft_breaks_reflow_paragraph_text() {
+        let terminal_renderer = TerminalRenderer::new();
+        let markdown_output =
+            terminal_renderer.render_markdown("First line\nwrapped line\nstill paragraph");
+        let plain_text = strip_ansi(&markdown_output);
+
+        assert!(plain_text.contains("First line wrapped line still paragraph"));
+    }
+
+    #[test]
+    fn streaming_state_flushes_long_sentences_without_blank_lines() {
+        let renderer = TerminalRenderer::new();
+        let mut state = MarkdownStreamState::default();
+        let delta = "This is a long paragraph meant to exercise sentence-aware flushing in the live stream renderer. It should become readable before the model emits a blank line or another structural markdown boundary. ";
+
+        let flushed = state.push(&renderer, delta).expect("sentence boundary should flush");
+        let plain_text = strip_ansi(&flushed);
+
+        assert!(plain_text.contains("sentence-aware flushing"));
+        assert!(state.pending.is_empty());
     }
 
     #[test]
